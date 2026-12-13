@@ -164,15 +164,15 @@ static inline void sha256_compress_arm_regs(uint32x4_t *s0_io, uint32x4_t *s1_io
 
         "add v30.4s, v7.4s, v27.4s\n\t"
         "sha256su0 v7.4s, v4.4s\n\t"
+        "ldp q29, q31, [%[kp], #192]\n\t"
         "mov v28.16b, v0.16b\n\t"
         "sha256h q0, q1, v30.4s\n\t"
         "sha256h2 q1, q28, v30.4s\n\t"
         "sha256su1 v7.4s, v5.4s, v6.4s\n\t"
 
-        /* Rounds 12..15: load K[48..63] via 2 ldp (zero callee-saved v8..v15 clobbers!) */
-        "ldp q29, q30, [%[kp], #192]\n\t"
+        /* Rounds 12..15: K[48..63] preloaded behind R11/R13 (zero L1 load-to-use stall, zero v8..v15 clobbers!) */
         "add v29.4s, v4.4s, v29.4s\n\t"
-        "add v30.4s, v5.4s, v30.4s\n\t"
+        "add v30.4s, v5.4s, v31.4s\n\t"
         "mov v28.16b, v0.16b\n\t"
         "sha256h q0, q1, v29.4s\n\t"
         "sha256h2 q1, q28, v29.4s\n\t"
