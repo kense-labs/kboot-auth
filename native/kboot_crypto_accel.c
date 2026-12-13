@@ -54,89 +54,169 @@ static inline uint32x4_t load_be_u32x4(const uint8_t *p) {
 static inline void sha256_compress_arm_regs(uint32x4_t *s0_io, uint32x4_t *s1_io,
                                             const uint8_t *blocks, size_t nblocks) {
     if (nblocks == 0) return;
-    uint32x4_t s0 = *s0_io;
-    uint32x4_t s1 = *s1_io;
-
-    /* Single base pointer prevents clang from emitting 16 separate adrp+ldr pairs; compiles to 8 ldp q,q. */
+    /* Hand-scheduled AArch64 SHA2 kernel: preloads ALL 16 K256 vectors once before loop (0 loads
+     * per block inside hot loop), software-pipelines su0/su1 & next-block load+rev32+add behind R14-15. */
+    register uint32x4_t s0 __asm__("v0") = *s0_io;
+    register uint32x4_t s1 __asm__("v1") = *s1_io;
     const uint32_t *kp = K256;
-    __asm__("" : "+r"(kp));
-    const uint32x4_t k0  = vld1q_u32(kp + 0);
-    const uint32x4_t k1  = vld1q_u32(kp + 4);
-    const uint32x4_t k2  = vld1q_u32(kp + 8);
-    const uint32x4_t k3  = vld1q_u32(kp + 12);
-    const uint32x4_t k4  = vld1q_u32(kp + 16);
-    const uint32x4_t k5  = vld1q_u32(kp + 20);
-    const uint32x4_t k6  = vld1q_u32(kp + 24);
-    const uint32x4_t k7  = vld1q_u32(kp + 28);
-    const uint32x4_t k8  = vld1q_u32(kp + 32);
-    const uint32x4_t k9  = vld1q_u32(kp + 36);
-    const uint32x4_t k10 = vld1q_u32(kp + 40);
-    const uint32x4_t k11 = vld1q_u32(kp + 44);
-    const uint32x4_t k12 = vld1q_u32(kp + 48);
-    const uint32x4_t k13 = vld1q_u32(kp + 52);
-    const uint32x4_t k14 = vld1q_u32(kp + 56);
-    const uint32x4_t k15 = vld1q_u32(kp + 60);
+    const uint8_t *blk = blocks;
+    size_t n = nblocks;
 
-    uint32x4_t m0 = load_be_u32x4(blocks);
-    uint32x4_t m1 = load_be_u32x4(blocks + 16);
-    uint32x4_t m2 = load_be_u32x4(blocks + 32);
-    uint32x4_t m3 = load_be_u32x4(blocks + 48);
-    blocks += 64;
-    nblocks--;
+    __asm__ volatile(
+        "ldp q16, q17, [%[kp], #0]\n\t"
+        "ldp q18, q19, [%[kp], #32]\n\t"
+        "ldp q20, q21, [%[kp], #64]\n\t"
+        "ldp q22, q23, [%[kp], #96]\n\t"
+        "ldp q24, q25, [%[kp], #128]\n\t"
+        "ldp q26, q27, [%[kp], #160]\n\t"
 
-#define H_ROUND(tv) do { \
-    tmp = abcd; \
-    abcd = vsha256hq_u32(abcd, efgh, (tv)); \
-    efgh = vsha256h2q_u32(efgh, tmp, (tv)); \
-} while (0)
+        "ld1 { v4.16b, v5.16b, v6.16b, v7.16b }, [%[blk]], #64\n\t"
+        "subs %[n], %[n], #1\n\t"
+        "rev32 v4.16b, v4.16b\n\t"
+        "rev32 v5.16b, v5.16b\n\t"
+        "rev32 v6.16b, v6.16b\n\t"
+        "rev32 v7.16b, v7.16b\n\t"
 
-#define SHA256_CORE_ROUNDS() do { \
-    t0 = vaddq_u32(m0, k0); \
-    t1 = vaddq_u32(m1, k1); \
-    H_ROUND(t0); m0 = vsha256su0q_u32(m0, m1); t2 = vaddq_u32(m2, k2); \
-    H_ROUND(t1); m0 = vsha256su1q_u32(m0, m2, m3); m1 = vsha256su0q_u32(m1, m2); t3 = vaddq_u32(m3, k3); \
-    H_ROUND(t2); m1 = vsha256su1q_u32(m1, m3, m0); m2 = vsha256su0q_u32(m2, m3); t0 = vaddq_u32(m0, k4); \
-    H_ROUND(t3); m2 = vsha256su1q_u32(m2, m0, m1); m3 = vsha256su0q_u32(m3, m0); t1 = vaddq_u32(m1, k5); \
-    H_ROUND(t0); m3 = vsha256su1q_u32(m3, m1, m2); m0 = vsha256su0q_u32(m0, m1); t2 = vaddq_u32(m2, k6); \
-    H_ROUND(t1); m0 = vsha256su1q_u32(m0, m2, m3); m1 = vsha256su0q_u32(m1, m2); t3 = vaddq_u32(m3, k7); \
-    H_ROUND(t2); m1 = vsha256su1q_u32(m1, m3, m0); m2 = vsha256su0q_u32(m2, m3); t0 = vaddq_u32(m0, k8); \
-    H_ROUND(t3); m2 = vsha256su1q_u32(m2, m0, m1); m3 = vsha256su0q_u32(m3, m0); t1 = vaddq_u32(m1, k9); \
-    H_ROUND(t0); m3 = vsha256su1q_u32(m3, m1, m2); m0 = vsha256su0q_u32(m0, m1); t2 = vaddq_u32(m2, k10); \
-    H_ROUND(t1); m0 = vsha256su1q_u32(m0, m2, m3); m1 = vsha256su0q_u32(m1, m2); t3 = vaddq_u32(m3, k11); \
-    H_ROUND(t2); m1 = vsha256su1q_u32(m1, m3, m0); m2 = vsha256su0q_u32(m2, m3); t0 = vaddq_u32(m0, k12); \
-    H_ROUND(t3); m2 = vsha256su1q_u32(m2, m0, m1); m3 = vsha256su0q_u32(m3, m0); t1 = vaddq_u32(m1, k13); \
-    H_ROUND(t0); m3 = vsha256su1q_u32(m3, m1, m2); t2 = vaddq_u32(m2, k14); \
-    H_ROUND(t1); t3 = vaddq_u32(m3, k15); \
-} while (0)
+        ".p2align 5\n\t"
+        "1:\n\t"
+        "mov v2.16b, v0.16b\n\t"
+        "mov v3.16b, v1.16b\n\t"
 
-    /* Branch-free pipelined hot loop for all full blocks except the last */
-    while (nblocks > 0) {
-        uint32x4_t abcd = s0, efgh = s1, tmp, t0, t1, t2, t3;
-        SHA256_CORE_ROUNDS();
-        m0 = load_be_u32x4(blocks);
-        m1 = load_be_u32x4(blocks + 16);
-        H_ROUND(t2);
-        m2 = load_be_u32x4(blocks + 32);
-        m3 = load_be_u32x4(blocks + 48);
-        blocks += 64;
-        H_ROUND(t3);
-        s0 = vaddq_u32(s0, abcd);
-        s1 = vaddq_u32(s1, efgh);
-        nblocks--;
-    }
+        /* Rounds 0..3: zero K256 loads + interleaved su0 / h / h2 / su1 */
+        "add v29.4s, v4.4s, v16.4s\n\t"
+        "sha256su0 v4.4s, v5.4s\n\t"
+        "mov v28.16b, v0.16b\n\t"
+        "sha256h q0, q1, v29.4s\n\t"
+        "sha256h2 q1, q28, v29.4s\n\t"
+        "sha256su1 v4.4s, v6.4s, v7.4s\n\t"
 
-    /* Final block (zero branches, zero extra loads) */
-    {
-        uint32x4_t abcd = s0, efgh = s1, tmp, t0, t1, t2, t3;
-        SHA256_CORE_ROUNDS();
-        H_ROUND(t2);
-        H_ROUND(t3);
-        s0 = vaddq_u32(s0, abcd);
-        s1 = vaddq_u32(s1, efgh);
-    }
+        "add v30.4s, v5.4s, v17.4s\n\t"
+        "sha256su0 v5.4s, v6.4s\n\t"
+        "mov v28.16b, v0.16b\n\t"
+        "sha256h q0, q1, v30.4s\n\t"
+        "sha256h2 q1, q28, v30.4s\n\t"
+        "sha256su1 v5.4s, v7.4s, v4.4s\n\t"
 
-#undef SHA256_CORE_ROUNDS
-#undef H_ROUND
+        "add v29.4s, v6.4s, v18.4s\n\t"
+        "sha256su0 v6.4s, v7.4s\n\t"
+        "mov v28.16b, v0.16b\n\t"
+        "sha256h q0, q1, v29.4s\n\t"
+        "sha256h2 q1, q28, v29.4s\n\t"
+        "sha256su1 v6.4s, v4.4s, v5.4s\n\t"
+
+        "add v30.4s, v7.4s, v19.4s\n\t"
+        "sha256su0 v7.4s, v4.4s\n\t"
+        "mov v28.16b, v0.16b\n\t"
+        "sha256h q0, q1, v30.4s\n\t"
+        "sha256h2 q1, q28, v30.4s\n\t"
+        "sha256su1 v7.4s, v5.4s, v6.4s\n\t"
+
+        /* Rounds 4..7 */
+        "add v29.4s, v4.4s, v20.4s\n\t"
+        "sha256su0 v4.4s, v5.4s\n\t"
+        "mov v28.16b, v0.16b\n\t"
+        "sha256h q0, q1, v29.4s\n\t"
+        "sha256h2 q1, q28, v29.4s\n\t"
+        "sha256su1 v4.4s, v6.4s, v7.4s\n\t"
+
+        "add v30.4s, v5.4s, v21.4s\n\t"
+        "sha256su0 v5.4s, v6.4s\n\t"
+        "mov v28.16b, v0.16b\n\t"
+        "sha256h q0, q1, v30.4s\n\t"
+        "sha256h2 q1, q28, v30.4s\n\t"
+        "sha256su1 v5.4s, v7.4s, v4.4s\n\t"
+
+        "add v29.4s, v6.4s, v22.4s\n\t"
+        "sha256su0 v6.4s, v7.4s\n\t"
+        "mov v28.16b, v0.16b\n\t"
+        "sha256h q0, q1, v29.4s\n\t"
+        "sha256h2 q1, q28, v29.4s\n\t"
+        "sha256su1 v6.4s, v4.4s, v5.4s\n\t"
+
+        "add v30.4s, v7.4s, v23.4s\n\t"
+        "sha256su0 v7.4s, v4.4s\n\t"
+        "mov v28.16b, v0.16b\n\t"
+        "sha256h q0, q1, v30.4s\n\t"
+        "sha256h2 q1, q28, v30.4s\n\t"
+        "sha256su1 v7.4s, v5.4s, v6.4s\n\t"
+
+        /* Rounds 8..11 */
+        "add v29.4s, v4.4s, v24.4s\n\t"
+        "sha256su0 v4.4s, v5.4s\n\t"
+        "mov v28.16b, v0.16b\n\t"
+        "sha256h q0, q1, v29.4s\n\t"
+        "sha256h2 q1, q28, v29.4s\n\t"
+        "sha256su1 v4.4s, v6.4s, v7.4s\n\t"
+
+        "add v30.4s, v5.4s, v25.4s\n\t"
+        "sha256su0 v5.4s, v6.4s\n\t"
+        "mov v28.16b, v0.16b\n\t"
+        "sha256h q0, q1, v30.4s\n\t"
+        "sha256h2 q1, q28, v30.4s\n\t"
+        "sha256su1 v5.4s, v7.4s, v4.4s\n\t"
+
+        "add v29.4s, v6.4s, v26.4s\n\t"
+        "sha256su0 v6.4s, v7.4s\n\t"
+        "mov v28.16b, v0.16b\n\t"
+        "sha256h q0, q1, v29.4s\n\t"
+        "sha256h2 q1, q28, v29.4s\n\t"
+        "sha256su1 v6.4s, v4.4s, v5.4s\n\t"
+
+        "add v30.4s, v7.4s, v27.4s\n\t"
+        "sha256su0 v7.4s, v4.4s\n\t"
+        "mov v28.16b, v0.16b\n\t"
+        "sha256h q0, q1, v30.4s\n\t"
+        "sha256h2 q1, q28, v30.4s\n\t"
+        "sha256su1 v7.4s, v5.4s, v6.4s\n\t"
+
+        /* Rounds 12..15: load K[48..63] via 2 ldp (zero callee-saved v8..v15 clobbers!) */
+        "ldp q29, q30, [%[kp], #192]\n\t"
+        "add v29.4s, v4.4s, v29.4s\n\t"
+        "add v30.4s, v5.4s, v30.4s\n\t"
+        "mov v28.16b, v0.16b\n\t"
+        "sha256h q0, q1, v29.4s\n\t"
+        "sha256h2 q1, q28, v29.4s\n\t"
+
+        "ldp q29, q31, [%[kp], #224]\n\t"
+        "mov v28.16b, v0.16b\n\t"
+        "sha256h q0, q1, v30.4s\n\t"
+        "sha256h2 q1, q28, v30.4s\n\t"
+
+        "add v29.4s, v6.4s, v29.4s\n\t"
+        "add v30.4s, v7.4s, v31.4s\n\t"
+        "cbz %[n], 2f\n\t"
+        "ld1 { v4.16b, v5.16b, v6.16b, v7.16b }, [%[blk]], #64\n\t"
+        "mov v28.16b, v0.16b\n\t"
+        "sha256h q0, q1, v29.4s\n\t"
+        "sha256h2 q1, q28, v29.4s\n\t"
+        "rev32 v4.16b, v4.16b\n\t"
+        "rev32 v5.16b, v5.16b\n\t"
+        "mov v28.16b, v0.16b\n\t"
+        "sha256h q0, q1, v30.4s\n\t"
+        "sha256h2 q1, q28, v30.4s\n\t"
+        "rev32 v6.16b, v6.16b\n\t"
+        "rev32 v7.16b, v7.16b\n\t"
+        "add v0.4s, v0.4s, v2.4s\n\t"
+        "add v1.4s, v1.4s, v3.4s\n\t"
+        "subs %[n], %[n], #1\n\t"
+        "b 1b\n\t"
+
+        "2:\n\t"
+        "mov v28.16b, v0.16b\n\t"
+        "sha256h q0, q1, v29.4s\n\t"
+        "sha256h2 q1, q28, v29.4s\n\t"
+        "mov v28.16b, v0.16b\n\t"
+        "sha256h q0, q1, v30.4s\n\t"
+        "sha256h2 q1, q28, v30.4s\n\t"
+        "add v0.4s, v0.4s, v2.4s\n\t"
+        "add v1.4s, v1.4s, v3.4s\n\t"
+        : "+w"(s0), "+w"(s1), [blk] "+r"(blk), [n] "+r"(n)
+        : [kp] "r"(kp)
+        : "v2", "v3", "v4", "v5", "v6", "v7",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+          "cc", "memory"
+    );
 
     *s0_io = s0;
     *s1_io = s1;
