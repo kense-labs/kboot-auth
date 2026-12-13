@@ -628,3 +628,60 @@ fn can_access(p: Principal, res: ResourceAcl, grants: const GrantEntry[:], right
 
     return false;
 }
+
+// ---------------------------------------------------------------------------
+// Temporary Signed URLs (Laravel `URL::temporarySignedRoute` equivalent)
+// & Hierarchical API Scope RBAC (`*`, `resource:*`, `resource:action`)
+// ---------------------------------------------------------------------------
+
+fn signed_url_create(path_and_query: const u8[:], expires_sec: i64, secret: const u8[:], out: u8[>..]&) {
+    let sep = if find(path_and_query, "?") >= 0 { "&" } else { "?" };
+    var unsigned_url: u8[>..] = [];
+    format(unsigned_url, path_and_query, sep, "expires=", expires_sec);
+    var sig: u8[>..] = [];
+    hmac_sha256_hex(secret, unsigned_url[..], sig);
+    format(out, unsigned_url[..], "&signature=", sig[..]);
+}
+
+fn signed_url_verify(full_url: const u8[:], now_sec: i64, secret: const u8[:]) -> bool {
+    let sig_pos = find(full_url, "&signature=");
+    if sig_pos <= 0 { return false; }
+    let unsigned_part = full_url[..sig_pos];
+    let provided_sig = full_url[sig_pos + 11..];
+    if provided_sig.len != 64 { return false; }
+
+    var exp_pos = find(unsigned_part, "?expires=");
+    if exp_pos < 0 { exp_pos = find(unsigned_part, "&expires="); }
+    if exp_pos < 0 { return false; }
+    let exp_rest = unsigned_part[exp_pos + 9..];
+    let amp = find(exp_rest, "&");
+    let exp_str = if amp < 0 { exp_rest } else { exp_rest[..amp] };
+    let exp_val, ok = parse_int(exp_str, 10);
+    if !ok || exp_val < now_sec { return false; }
+
+    var expected_sig: u8[>..] = [];
+    hmac_sha256_hex(secret, unsigned_part, expected_sig);
+    return ct_eq(expected_sig[..], provided_sig);
+}
+
+// Check if a comma-separated list of granted scopes satisfies `required` (e.g. "orders:write").
+// Supports global wildcard "*" and resource wildcard "orders:*".
+fn scopes_allow(granted_csv: const u8[:], required: const u8[:]) -> bool {
+    let req = trim(required);
+    if req.len == 0 { return true; }
+    let req_colon = find(req, ":");
+    var pos: i64 = 0;
+    while pos <= granted_csv.len {
+        let comma = find(granted_csv[pos..], ",");
+        let end = if comma < 0 { granted_csv.len } else { pos + comma };
+        let g = trim(granted_csv[pos..end]);
+        if g == "*" || g == req { return true; }
+        if req_colon > 0 && ends_with(g, ":*") {
+            let prefix = g[..g.len - 1]; // includes ':'
+            if starts_with(req, prefix) { return true; }
+        }
+        if comma < 0 { break; }
+        pos = end + 1;
+    }
+    return false;
+}
