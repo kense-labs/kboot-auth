@@ -459,6 +459,56 @@ fn mask_secret(s: const u8[:], out: u8[>..]&) {
     out.append(s[s.len - 4..]);
 }
 
+// Personal Access Token (PAT / API key): generates plaintext token (show once) + SHA-256 hex hash (store in DB).
+fn pat_generate(prefix: const u8[:], token_out: u8[>..]&, hash_out: u8[>..]&) {
+    let start = token_out.len;
+    generate_token(prefix, 32, token_out);
+    sha256_hex(token_out[start..], hash_out);
+}
+
+fn pat_verify(plaintext_token: const u8[:], stored_sha256_hex: const u8[:]) -> bool {
+    var computed: u8[>..] = [];
+    sha256_hex(plaintext_token, computed);
+    return ct_eq(computed[..], stored_sha256_hex);
+}
+
+// HMAC-SHA256 stateless CSRF token bound to a session ID (`nonce.mac`), verified in constant time.
+fn csrf_generate(session_id: const u8[:], secret: const u8[:], out: u8[>..]&) {
+    var nonce: u8[>..] = [];
+    generate_token("", 16, nonce);
+    var msg: u8[>..] = [];
+    format(msg, session_id, ":", nonce[..]);
+    let mac = hmac_sha256(secret, msg[..]);
+    out.append(nonce[..]);
+    out.push('.');
+    base64url_encode(mac[..], out);
+}
+
+fn csrf_verify(session_id: const u8[:], token: const u8[:], secret: const u8[:]) -> bool {
+    let dot = find(token, ".");
+    if dot <= 0 || dot + 1 >= token.len { return false; }
+    let nonce = token[..dot];
+    let sig = token[dot + 1..];
+    var msg: u8[>..] = [];
+    format(msg, session_id, ":", nonce);
+    let mac = hmac_sha256(secret, msg[..]);
+    var expected: u8[>..] = [];
+    base64url_encode(mac[..], expected);
+    return ct_eq(expected[..], sig);
+}
+
+// OAuth 2.1 Authorization Code + PKCE verifier (enforces S256 strictly).
+fn oauth_issue_code(out: u8[>..]&) {
+    generate_token("ksac_", 24, out);
+}
+
+fn oauth_verify_pkce_exchange(code_verifier: const u8[:], code_challenge: const u8[:],
+                              method: const u8[:]) -> bool {
+    if code_verifier.len < 43 || code_verifier.len > 128 { return false; }
+    if method != "S256" { return false; }
+    return pkce_verify(code_verifier, code_challenge);
+}
+
 // ---------------------------------------------------------------------------
 // DDD Access Model & Policy Gate (owner ∪ grants ∪ public + agent inheritance)
 // ---------------------------------------------------------------------------
