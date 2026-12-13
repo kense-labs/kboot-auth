@@ -2,15 +2,27 @@ import std;
 import kboot_auth from "..";
 
 fn test_sha256_hmac_pbkdf2() {
-    // NIST SHA-256 vector for "abc"
+    // NIST FIPS 180-4 SHA-256 vectors ("", "abc", 448-bit)
+    var h0: u8[>..] = [];
+    kboot_auth::sha256_hex("", h0);
+    assert(h0[..] == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     var h: u8[>..] = [];
     kboot_auth::sha256_hex("abc", h);
     assert(h[..] == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    var h448: u8[>..] = [];
+    kboot_auth::sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", h448);
+    assert(h448[..] == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
 
     // RFC 4231 HMAC-SHA256 test case 2: key="Jefe", data="what do ya want for nothing?"
     var mac: u8[>..] = [];
     kboot_auth::hmac_sha256_hex("Jefe", "what do ya want for nothing?", mac);
     assert(mac[..] == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+
+    // RFC 6070 / PBKDF2-HMAC-SHA256 vector: pass="password", salt="salt", c=2
+    let dk2 = kboot_auth::pbkdf2_sha256_block1("password", "salt", 2);
+    var dk2_hex: u8[>..] = [];
+    kboot_auth::hex_encode(dk2[..], dk2_hex);
+    assert(dk2_hex[..] == "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43");
 
     // Password hash + verify
     var ph: u8[>..] = [];
@@ -31,6 +43,13 @@ fn test_jwt_and_pkce() {
     assert(!kboot_auth::jwt_verify_hs256(tok[..], "top-secret-key", 2000000001, claims2));
     // Wrong secret rejected
     assert(!kboot_auth::jwt_verify_hs256(tok[..], "wrong-secret", 1700000000, claims2));
+    // alg=none unsigned token rejected
+    assert(!kboot_auth::jwt_verify_hs256("eyJhbGciOiJub25lIn0.eyJzdWIiOiJhZG1pbiJ9.", "top-secret-key", 1700000000, claims2));
+    // Future nbf rejected
+    var tok_nbf: u8[>..] = [];
+    kboot_auth::jwt_sign_hs256("{\"sub\":\"u1\",\"nbf\":1800000000,\"exp\":2000000000}", "top-secret-key", tok_nbf);
+    assert(!kboot_auth::jwt_verify_hs256(tok_nbf[..], "top-secret-key", 1700000000, claims2));
+    assert(kboot_auth::jwt_verify_hs256(tok_nbf[..], "top-secret-key", 1800000001, claims2));
 
     // PKCE S256
     var chal: u8[>..] = [];
