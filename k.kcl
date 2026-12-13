@@ -1,6 +1,6 @@
 package {
     name = "kboot_auth"
-    version = "0.3.0"
+    version = "0.4.0"
     license = "MIT"
     description = "Pure-K cryptography (SHA-256, HMAC-SHA256, PBKDF2, Base64URL, HS256 JWT, PKCE), token generation, and DDD access policy gate."
     edition = "2026"
