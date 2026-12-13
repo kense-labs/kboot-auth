@@ -9,11 +9,25 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define KBOOT_ALIGN64 __declspec(align(64))
+#define KBOOT_TLS __declspec(thread)
+#else
+#define KBOOT_ALIGN64 __attribute__((aligned(64)))
+#define KBOOT_TLS _Thread_local
+#endif
+
 #if defined(__aarch64__) && (defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_CRYPTO))
 #include <arm_neon.h>
 #define KBOOT_HAS_ARM_SHA2 1
+#define KBOOT_HAS_X86_SHANI 0
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SHA__) && defined(__SSSE3__)
+#include <immintrin.h>
+#define KBOOT_HAS_ARM_SHA2 0
+#define KBOOT_HAS_X86_SHANI 1
 #else
 #define KBOOT_HAS_ARM_SHA2 0
+#define KBOOT_HAS_X86_SHANI 0
 #endif
 
 typedef struct {
@@ -21,7 +35,7 @@ typedef struct {
     int64_t len;
 } k_sl_u8;
 
-static const uint32_t K256[64] __attribute__((aligned(64))) = {
+static KBOOT_ALIGN64 const uint32_t K256[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
     0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
     0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
@@ -451,6 +465,232 @@ static void pbkdf2_sha256_raw(const uint8_t *pass, size_t plen,
     }
     vst1q_u8(out, vrev32q_u8(vreinterpretq_u8_u32(t0)));
     vst1q_u8(out + 16, vrev32q_u8(vreinterpretq_u8_u32(t1)));
+}
+
+#elif KBOOT_HAS_X86_SHANI
+
+/* Intel x86_64 SHA-NI hardware SHA-256 (Sapphire Rapids / Zen+):
+ *   state0 = [A, B, E, F] (lane3=A, lane2=B, lane1=E, lane0=F)
+ *   state1 = [C, D, G, H] (lane3=C, lane2=D, lane1=G, lane0=H)
+ */
+static inline void sha256_init_shani(__m128i *s0, __m128i *s1) {
+    *s0 = _mm_set_epi32((int)H256_INIT[0], (int)H256_INIT[1], (int)H256_INIT[4], (int)H256_INIT[5]);
+    *s1 = _mm_set_epi32((int)H256_INIT[2], (int)H256_INIT[3], (int)H256_INIT[6], (int)H256_INIT[7]);
+}
+
+static inline void sha256_compress_shani(__m128i *s0_io, __m128i *s1_io, const uint8_t *blocks, size_t nblocks) {
+    const __m128i shuf = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+    __m128i state0 = *s0_io;
+    __m128i state1 = *s1_io;
+    const uint32_t *kp = K256;
+
+    for (size_t b = 0; b < nblocks; b++, blocks += 64) {
+        __m128i abef_save = state0;
+        __m128i cdgh_save = state1;
+
+        __m128i msg0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(blocks + 0)),  shuf);
+        __m128i msg1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(blocks + 16)), shuf);
+        __m128i msg2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(blocks + 32)), shuf);
+        __m128i msg3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(blocks + 48)), shuf);
+
+        __m128i tmp;
+
+#define SHANI_STEP(m_cur, m_prev1, m_next, k_off) do { \
+    __m128i ms = _mm_add_epi32((m_cur), _mm_load_si128((const __m128i *)(kp + (k_off)))); \
+    state1 = _mm_sha256rnds2_epu32(state1, state0, ms); \
+    tmp = _mm_alignr_epi8((m_cur), (m_prev1), 4); \
+    (m_next) = _mm_add_epi32((m_next), tmp); \
+    (m_next) = _mm_sha256msg2_epu32((m_next), (m_cur)); \
+    ms = _mm_shuffle_epi32(ms, 0x0E); \
+    state0 = _mm_sha256rnds2_epu32(state0, state1, ms); \
+    (m_prev1) = _mm_sha256msg1_epu32((m_prev1), (m_cur)); \
+} while (0)
+
+        /* Rounds 0..3 */
+        {
+            __m128i ms = _mm_add_epi32(msg0, _mm_load_si128((const __m128i *)(kp + 0)));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, ms);
+            ms = _mm_shuffle_epi32(ms, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, ms);
+        }
+        /* Rounds 4..7 */
+        {
+            __m128i ms = _mm_add_epi32(msg1, _mm_load_si128((const __m128i *)(kp + 4)));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, ms);
+            msg0 = _mm_sha256msg1_epu32(msg0, msg1);
+            ms = _mm_shuffle_epi32(ms, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, ms);
+        }
+        /* Rounds 8..11 */
+        {
+            __m128i ms = _mm_add_epi32(msg2, _mm_load_si128((const __m128i *)(kp + 8)));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, ms);
+            msg1 = _mm_sha256msg1_epu32(msg1, msg2);
+            ms = _mm_shuffle_epi32(ms, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, ms);
+        }
+        /* Rounds 12..51 */
+        SHANI_STEP(msg3, msg2, msg0, 12);
+        SHANI_STEP(msg0, msg3, msg1, 16);
+        SHANI_STEP(msg1, msg0, msg2, 20);
+        SHANI_STEP(msg2, msg1, msg3, 24);
+        SHANI_STEP(msg3, msg2, msg0, 28);
+        SHANI_STEP(msg0, msg3, msg1, 32);
+        SHANI_STEP(msg1, msg0, msg2, 36);
+        SHANI_STEP(msg2, msg1, msg3, 40);
+        SHANI_STEP(msg3, msg2, msg0, 44);
+        SHANI_STEP(msg0, msg3, msg1, 48);
+        /* Rounds 52..55 */
+        {
+            __m128i ms = _mm_add_epi32(msg1, _mm_load_si128((const __m128i *)(kp + 52)));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, ms);
+            tmp = _mm_alignr_epi8(msg1, msg0, 4);
+            msg2 = _mm_add_epi32(msg2, tmp);
+            msg2 = _mm_sha256msg2_epu32(msg2, msg1);
+            ms = _mm_shuffle_epi32(ms, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, ms);
+        }
+        /* Rounds 56..59 */
+        {
+            __m128i ms = _mm_add_epi32(msg2, _mm_load_si128((const __m128i *)(kp + 56)));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, ms);
+            tmp = _mm_alignr_epi8(msg2, msg1, 4);
+            msg3 = _mm_add_epi32(msg3, tmp);
+            msg3 = _mm_sha256msg2_epu32(msg3, msg2);
+            ms = _mm_shuffle_epi32(ms, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, ms);
+        }
+        /* Rounds 60..63 */
+        {
+            __m128i ms = _mm_add_epi32(msg3, _mm_load_si128((const __m128i *)(kp + 60)));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, ms);
+            ms = _mm_shuffle_epi32(ms, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, ms);
+        }
+#undef SHANI_STEP
+
+        state0 = _mm_add_epi32(state0, abef_save);
+        state1 = _mm_add_epi32(state1, cdgh_save);
+    }
+    *s0_io = state0;
+    *s1_io = state1;
+}
+
+static inline void sha256_store_shani(__m128i state0, __m128i state1, uint8_t out[32]) {
+    const __m128i shuf = _mm_set_epi64x(0x0001020304050607LL, 0x08090a0b0c0d0e0fLL);
+    __m128i abcd = _mm_unpackhi_epi64(state1, state0);
+    __m128i efgh = _mm_unpacklo_epi64(state1, state0);
+    _mm_storeu_si128((__m128i *)(out + 0),  _mm_shuffle_epi8(abcd, shuf));
+    _mm_storeu_si128((__m128i *)(out + 16), _mm_shuffle_epi8(efgh, shuf));
+}
+
+static void sha256_finish_shani(__m128i s0, __m128i s1, uint64_t prefix_bytes,
+                                const uint8_t *data, size_t len, uint8_t out[32]) {
+    size_t full = len >> 6;
+    if (full > 0) {
+        sha256_compress_shani(&s0, &s1, data, full);
+        data += full << 6;
+        len &= 63;
+    }
+    uint8_t pad[128];
+    if (len > 0) memcpy(pad, data, len);
+    pad[len] = 0x80;
+    size_t pad_len = (len < 56) ? 64 : 128;
+    memset(pad + len + 1, 0, pad_len - len - 9);
+    uint64_t bits = (prefix_bytes + (full << 6) + len) * 8ULL;
+    for (int i = 0; i < 8; i++) pad[pad_len - 8 + i] = (uint8_t)((bits >> (56 - i * 8)) & 0xFFu);
+    sha256_compress_shani(&s0, &s1, pad, pad_len >> 6);
+    sha256_store_shani(s0, s1, out);
+}
+
+static void sha256_raw(const uint8_t *data, size_t len, uint8_t out[32]) {
+    __m128i s0, s1;
+    sha256_init_shani(&s0, &s1);
+    sha256_finish_shani(s0, s1, 0, data, len, out);
+}
+
+static void hmac_precompute_shani(const uint8_t *key, size_t klen,
+                                  __m128i *in0, __m128i *in1, __m128i *out0, __m128i *out1) {
+    static KBOOT_TLS uint8_t cached_key[64];
+    static KBOOT_TLS size_t cached_klen = (size_t)-1;
+    static KBOOT_TLS __m128i c_in0, c_in1, c_out0, c_out1;
+    if (klen <= 64 && klen == cached_klen && (klen == 0 || memcmp(cached_key, key, klen) == 0)) {
+        *in0 = c_in0; *in1 = c_in1; *out0 = c_out0; *out1 = c_out1;
+        return;
+    }
+    uint8_t kb[64]; memset(kb, 0, 64);
+    if (klen > 64) sha256_raw(key, klen, kb);
+    else if (klen > 0) memcpy(kb, key, klen);
+    uint8_t pad[64];
+    for (int i = 0; i < 64; i++) pad[i] = kb[i] ^ 0x36u;
+    sha256_init_shani(in0, in1);
+    sha256_compress_shani(in0, in1, pad, 1);
+    for (int i = 0; i < 64; i++) pad[i] = kb[i] ^ 0x5cu;
+    sha256_init_shani(out0, out1);
+    sha256_compress_shani(out0, out1, pad, 1);
+    if (klen <= 64) {
+        if (klen > 0) memcpy(cached_key, key, klen);
+        cached_klen = klen;
+        c_in0 = *in0; c_in1 = *in1; c_out0 = *out0; c_out1 = *out1;
+    }
+}
+
+static void hmac_sha256_raw(const uint8_t *key, size_t klen,
+                            const uint8_t *msg, size_t mlen, uint8_t out[32]) {
+    __m128i in0, in1, out0, out1;
+    hmac_precompute_shani(key, klen, &in0, &in1, &out0, &out1);
+    uint8_t idig[32];
+    sha256_finish_shani(in0, in1, 64, msg, mlen, idig);
+    sha256_finish_shani(out0, out1, 64, idig, 32, out);
+}
+
+static void pbkdf2_sha256_raw(const uint8_t *pass, size_t plen,
+                              const uint8_t *salt, size_t slen,
+                              int64_t iterations, uint8_t out[32]) {
+    __m128i in0, in1, out0, out1;
+    hmac_precompute_shani(pass, plen, &in0, &in1, &out0, &out1);
+    uint8_t sbuf[256];
+    if (slen + 4 <= sizeof(sbuf)) {
+        if (slen > 0) memcpy(sbuf, salt, slen);
+        sbuf[slen] = 0; sbuf[slen+1] = 0; sbuf[slen+2] = 0; sbuf[slen+3] = 1;
+        uint8_t idig[32];
+        sha256_finish_shani(in0, in1, 64, sbuf, slen + 4, idig);
+        sha256_finish_shani(out0, out1, 64, idig, 32, out);
+    } else {
+        __m128i s0 = in0, s1 = in1;
+        size_t full = slen >> 6;
+        if (full > 0) sha256_compress_shani(&s0, &s1, salt, full);
+        size_t rem = slen & 63;
+        uint8_t tail[68];
+        if (rem > 0) memcpy(tail, salt + (full << 6), rem);
+        tail[rem] = 0; tail[rem+1] = 0; tail[rem+2] = 0; tail[rem+3] = 1;
+        uint8_t idig[32];
+        sha256_finish_shani(s0, s1, 64 + (full << 6), tail, rem + 4, idig);
+        sha256_finish_shani(out0, out1, 64, idig, 32, out);
+    }
+    uint8_t ublk[64];
+    memset(ublk, 0, 64);
+    memcpy(ublk, out, 32);
+    ublk[32] = 0x80;
+    ublk[62] = 0x03; ublk[63] = 0x00;
+    uint8_t iblk[64];
+    memset(iblk, 0, 64);
+    iblk[32] = 0x80;
+    iblk[62] = 0x03; iblk[63] = 0x00;
+    __m128i acc0 = _mm_loadu_si128((const __m128i *)(out + 0));
+    __m128i acc1 = _mm_loadu_si128((const __m128i *)(out + 16));
+    for (int64_t iter = 1; iter < iterations; iter++) {
+        __m128i is0 = in0, is1 = in1;
+        sha256_compress_shani(&is0, &is1, ublk, 1);
+        sha256_store_shani(is0, is1, iblk);
+        __m128i os0 = out0, os1 = out1;
+        sha256_compress_shani(&os0, &os1, iblk, 1);
+        sha256_store_shani(os0, os1, ublk);
+        acc0 = _mm_xor_si128(acc0, _mm_loadu_si128((const __m128i *)(ublk + 0)));
+        acc1 = _mm_xor_si128(acc1, _mm_loadu_si128((const __m128i *)(ublk + 16)));
+    }
+    _mm_storeu_si128((__m128i *)(out + 0), acc0);
+    _mm_storeu_si128((__m128i *)(out + 16), acc1);
 }
 
 #else
