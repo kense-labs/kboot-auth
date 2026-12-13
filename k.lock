@@ -1,5 +1,5 @@
 KLOCK	1
 project	kboot_auth	.	0.5.0	e714771afa276514291c347e5ef092504b51a1cd32191d0909ac2a3b9540925e
-path	kboot_ddd	../kboot-ddd	0.5.0		beb63c7899e56d955aae97d8a93622b4e67470a4998b6ff059e5ebb892e41cfa	
+path	kboot_ddd	../kboot-ddd	0.5.0		dadcfc59dce70184927b3c97697e24c2df8386591c99207944a263b72cb1d502	
 edge	0	1	run	
-checksum	818fb476bf3b137ad72e4874bbe52189869cbf6d5c0db0e3c3cbc7f0efa9d1ef
+checksum	f4e0b5b5c78d14c5ad0efa46362c0f1bae8355fe7db825f054f5cbbcdd22f9f4

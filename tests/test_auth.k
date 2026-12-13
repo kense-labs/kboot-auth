@@ -51,6 +51,27 @@ fn test_jwt_and_pkce() {
     assert(!kboot_auth::jwt_verify_hs256(tok_nbf[..], "top-secret-key", 1700000000, claims2));
     assert(kboot_auth::jwt_verify_hs256(tok_nbf[..], "top-secret-key", 1800000001, claims2));
 
+    // Enterprise strict JWT (iss + aud + clock-skew leeway) & zero-downtime secret rotation
+    var tok_strict: u8[>..] = [];
+    kboot_auth::jwt_sign_hs256(
+        "{\"sub\":\"u9\",\"iss\":\"kense-auth\",\"aud\":\"kboot-api\",\"nbf\":1700000010,\"exp\":1700000100}",
+        "old-secret-v1", tok_strict);
+    var sc: u8[>..] = [];
+    assert(kboot_auth::jwt_verify_hs256_strict(tok_strict[..], "old-secret-v1", 1700000005, "kense-auth", "kboot-api", 10, sc));
+    assert(!kboot_auth::jwt_verify_hs256_strict(tok_strict[..], "old-secret-v1", 1700000050, "wrong-iss", "kboot-api", 10, sc));
+    assert(!kboot_auth::jwt_verify_hs256_strict(tok_strict[..], "old-secret-v1", 1700000050, "kense-auth", "wrong-aud", 10, sc));
+    var rot_claims: u8[>..] = [];
+    assert(kboot_auth::jwt_verify_hs256_rotated(tok_strict[..], "new-secret-v2", "old-secret-v1", 1700000050, rot_claims));
+    assert(!kboot_auth::jwt_verify_hs256_rotated(tok_strict[..], "new-secret-v2", "other-secret", 1700000050, rot_claims));
+
+    // Enterprise hash-only API key generation & constant-time verification
+    var raw_key: u8[>..] = [];
+    var key_hash: u8[>..] = [];
+    kboot_auth::api_key_generate("kb_live", raw_key, key_hash);
+    assert(starts_with(raw_key[..], "kb_live_") && key_hash.len == 64);
+    assert(kboot_auth::api_key_verify(raw_key[..], key_hash[..]));
+    assert(!kboot_auth::api_key_verify("kb_live_tampered_key", key_hash[..]));
+
     // PKCE S256
     var chal: u8[>..] = [];
     kboot_auth::pkce_s256_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", chal);

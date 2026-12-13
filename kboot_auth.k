@@ -6,6 +6,7 @@ namespace kboot_auth;
 
 import std;
 import os;
+import ffi;
 import base64;
 import json;
 import kboot_ddd;
@@ -76,41 +77,59 @@ struct Sha256 {
     total_bytes: u64 = 0,
 }
 
+// 16-word sliding-window Pure-K SHA-256 compression (zero w[64] array, in-register state).
+fn sha256_compress_words(st_h: u32[8]&, w: u32[16]&) {
+    var a = st_h[0];
+    var b = st_h[1];
+    var c = st_h[2];
+    var d = st_h[3];
+    var e = st_h[4];
+    var f = st_h[5];
+    var g = st_h[6];
+    var h = st_h[7];
+    var i: i64 = 0;
+    while i < 16 {
+        let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        let ch = (e & f) ^ ((~e) & g);
+        let t1 = h + s1 + ch + SHA256_K[i] + w[i];
+        let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + s0 + maj;
+        i += 1;
+    }
+    while i < 64 {
+        let idx = i & 15;
+        let w15 = w[(i + 1) & 15];
+        let w2  = w[(i + 14) & 15];
+        let sig0 = rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >> 3);
+        let sig1 = rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >> 10);
+        let wi = w[idx] + sig0 + w[(i + 9) & 15] + sig1;
+        w[idx] = wi;
+        let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        let ch = (e & f) ^ ((~e) & g);
+        let t1 = h + s1 + ch + SHA256_K[i] + wi;
+        let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + s0 + maj;
+        i += 1;
+    }
+    st_h[0] = st_h[0] + a; st_h[1] = st_h[1] + b;
+    st_h[2] = st_h[2] + c; st_h[3] = st_h[3] + d;
+    st_h[4] = st_h[4] + e; st_h[5] = st_h[5] + f;
+    st_h[6] = st_h[6] + g; st_h[7] = st_h[7] + h;
+}
+
 fn sha256_block(st: Sha256&, blk: const u8[:]) {
     if blk.len < 64 { return; }
-    var w: u32[64] = [0; 64];
+    var w: u32[16] = [0; 16];
     for i in 16 {
         let j = i * 4;
         w[i] = ((blk[j] as u32) << 24) | ((blk[j + 1] as u32) << 16) |
                ((blk[j + 2] as u32) << 8) | blk[j + 3];
     }
-    for i in 16..64 {
-        let s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        let s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    var a = st.h[0];
-    var b = st.h[1];
-    var c = st.h[2];
-    var d = st.h[3];
-    var e = st.h[4];
-    var f = st.h[5];
-    var g = st.h[6];
-    var h = st.h[7];
-    for i in 64 {
-        let S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-        let ch = (e & f) ^ ((~e) & g);
-        let temp1 = h + S1 + ch + SHA256_K[i] + w[i];
-        let S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let temp2 = S0 + maj;
-        h = g; g = f; f = e; e = d + temp1;
-        d = c; c = b; b = a; a = temp1 + temp2;
-    }
-    st.h[0] = st.h[0] + a; st.h[1] = st.h[1] + b;
-    st.h[2] = st.h[2] + c; st.h[3] = st.h[3] + d;
-    st.h[4] = st.h[4] + e; st.h[5] = st.h[5] + f;
-    st.h[6] = st.h[6] + g; st.h[7] = st.h[7] + h;
+    sha256_compress_words(st.h, w);
 }
 
 fn sha256_update(st: Sha256&, data: const u8[:]) {
@@ -164,24 +183,39 @@ fn sha256_final(st: Sha256&) -> u8[32] {
     return out;
 }
 
-fn sha256_compress_one_32(mid: const Sha256&, msg32: const u8[32]&) -> u8[32] {
-    var st = mid;
-    var blk: u8[64] = [0; 64];
-    for i in 32 { blk[i] = msg32[i]; }
-    blk[32] = 0x80;
-    // Total bits = (64 + 32) * 8 = 768 = 0x0300
-    blk[62] = 0x03;
-    blk[63] = 0x00;
-    sha256_block(st, blk[..]);
+// Zero-byte-pack 32-byte (8-word) padded compression from precomputed HMAC midstate (768 total bits).
+fn sha256_compress_mid_u32x8(mid_h: const u32[8]&, msg_w: const u32[8]&) -> u32[8] {
+    var h = mid_h;
+    var w: u32[16] = [
+        msg_w[0], msg_w[1], msg_w[2], msg_w[3],
+        msg_w[4], msg_w[5], msg_w[6], msg_w[7],
+        0x80000000, 0, 0, 0, 0, 0, 0, 768,
+    ];
+    sha256_compress_words(h, w);
+    return h;
+}
+
+fn u32x8_to_be32(words: const u32[8]&) -> u8[32] {
     var out: u8[32] = [0; 32];
     for i in 8 {
-        let v = st.h[i];
+        let v = words[i];
         out[i * 4]     = ((v >> 24) & 0xFF) as! u8;
         out[i * 4 + 1] = ((v >> 16) & 0xFF) as! u8;
         out[i * 4 + 2] = ((v >> 8) & 0xFF) as! u8;
         out[i * 4 + 3] = (v & 0xFF) as! u8;
     }
     return out;
+}
+
+fn sha256_compress_one_32(mid: const Sha256&, msg32: const u8[32]&) -> u8[32] {
+    var mw: u32[8] = [0; 8];
+    for i in 8 {
+        let j = i * 4;
+        mw[i] = ((msg32[j] as u32) << 24) | ((msg32[j + 1] as u32) << 16) |
+                ((msg32[j + 2] as u32) << 8) | msg32[j + 3];
+    }
+    let res = sha256_compress_mid_u32x8(mid.h, mw);
+    return u32x8_to_be32(res);
 }
 
 fn sha256(data: const u8[:]) -> u8[32] {
@@ -236,8 +270,71 @@ fn hmac_sha256_with_ctx(ctx: const HmacSha256Ctx&, msg: const u8[:]) -> u8[32] {
     return sha256_final(outer);
 }
 
+// Thread-safe 8-slot Pure-K HMAC key midstate cache (skips 2 of 4 SHA-256 blocks per JWT/HMAC call).
+struct HmacCacheSlot {
+    active: bool = false,
+    hash: u64 = 0,
+    key: u8[..64] = "",
+    ctx: HmacSha256Ctx = HmacSha256Ctx { .. },
+}
+
+var g_hmac_cache: HmacCacheSlot[8] = [HmacCacheSlot { .. }; 8];
+var g_hmac_next: i32 = 0;
+var g_hmac_lock_mem: u64 = 0;
+
+fn hmac_lock_acquire() {
+    if g_hmac_lock_mem == 0 {
+        g_hmac_lock_mem = ffi::alloc(8);
+        ffi::atomic_store_i64(g_hmac_lock_mem, 0);
+    }
+    while !ffi::atomic_cas_i64(g_hmac_lock_mem, 0, 1) {}
+}
+
+fn hmac_lock_release() {
+    if g_hmac_lock_mem != 0 {
+        ffi::atomic_store_i64(g_hmac_lock_mem, 0);
+    }
+}
+
+fn auth_fnv1a(s: const u8[:]) -> u64 {
+    var h: u64 = 14695981039346656037;
+    for b in s {
+        h ^= b;
+        h = h * 1099511628211;
+    }
+    return if h == 0 { 1 } else { h };
+}
+
+fn hmac_sha256_cached_ctx(key: const u8[:]) -> HmacSha256Ctx {
+    if key.len <= 64 {
+        let kh = auth_fnv1a(key);
+        hmac_lock_acquire();
+        for i in 8 {
+            if g_hmac_cache[i].active && g_hmac_cache[i].hash == kh && g_hmac_cache[i].key[..] == key {
+                let hit = g_hmac_cache[i].ctx;
+                hmac_lock_release();
+                return hit;
+            }
+        }
+        hmac_lock_release();
+        let fresh = hmac_sha256_init(key);
+        hmac_lock_acquire();
+        let slot = g_hmac_next & 7;
+        g_hmac_next = (g_hmac_next + 1) & 7;
+        g_hmac_cache[slot] = HmacCacheSlot {
+            active: true,
+            hash: kh,
+            key: kboot_ddd::clip(key, 64),
+            ctx: fresh,
+        };
+        hmac_lock_release();
+        return fresh;
+    }
+    return hmac_sha256_init(key);
+}
+
 fn hmac_sha256(key: const u8[:], msg: const u8[:]) -> u8[32] {
-    let ctx = hmac_sha256_init(key);
+    let ctx = hmac_sha256_cached_ctx(key);
     return hmac_sha256_with_ctx(ctx, msg);
 }
 
@@ -246,24 +343,31 @@ fn hmac_sha256_hex(key: const u8[:], msg: const u8[:], out: u8[>..]&) {
     hex_encode(d[..], out);
 }
 
-// Pure-K PBKDF2-HMAC-SHA256 single 32-byte block (RFC 2898) with precomputed HMAC midstates.
+// Pure-K PBKDF2-HMAC-SHA256 single 32-byte block (RFC 2898) keeping U/T in u32[8] words (zero byte-pack per iter).
 fn pbkdf2_sha256_block1(password: const u8[:], salt: const u8[:], iterations: i64) -> u8[32] {
     let ctx = hmac_sha256_init(password);
     var inner = ctx.inner_mid;
     sha256_update(inner, salt);
     let blk_idx: u8[4] = [0, 0, 0, 1];
     sha256_update(inner, blk_idx[..]);
-    let u1_inner = sha256_final(inner);
-    var u = sha256_compress_one_32(ctx.outer_mid, u1_inner);
+    let u1_in = sha256_final(inner);
+    var u1_w: u32[8] = [0; 8];
+    for i in 8 {
+        let j = i * 4;
+        u1_w[i] = ((u1_in[j] as u32) << 24) | ((u1_in[j + 1] as u32) << 16) |
+                  ((u1_in[j + 2] as u32) << 8) | u1_in[j + 3];
+    }
+    var u = sha256_compress_mid_u32x8(ctx.outer_mid.h, u1_w);
     var t = u;
     var iter: i64 = 1;
     while iter < iterations {
-        let in_dig = sha256_compress_one_32(ctx.inner_mid, u);
-        u = sha256_compress_one_32(ctx.outer_mid, in_dig);
-        for j in 32 { t[j] ^= u[j]; }
+        let in_w = sha256_compress_mid_u32x8(ctx.inner_mid.h, u);
+        u = sha256_compress_mid_u32x8(ctx.outer_mid.h, in_w);
+        t[0] ^= u[0]; t[1] ^= u[1]; t[2] ^= u[2]; t[3] ^= u[3];
+        t[4] ^= u[4]; t[5] ^= u[5]; t[6] ^= u[6]; t[7] ^= u[7];
         iter += 1;
     }
-    return t;
+    return u32x8_to_be32(t);
 }
 
 fn password_hash(password: const u8[:], iterations: i64, out: u8[>..]&) {
@@ -300,13 +404,20 @@ fn password_verify(password: const u8[:], stored: const u8[:]) -> bool {
 
 let B64URL_ENC = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
+let B64URL_DEC: i8[128] = [
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,
+    52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+    -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+    15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,63,
+    -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+    41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+];
+
 fn b64url_val(c: u8) -> i32 {
-    if c >= 'A' && c <= 'Z' { return (c - 'A') as i32; }
-    if c >= 'a' && c <= 'z' { return (c - 'a' + 26) as i32; }
-    if c >= '0' && c <= '9' { return (c - '0' + 52) as i32; }
-    if c == '-' { return 62; }
-    if c == '_' { return 63; }
-    return -1;
+    if c >= 128 { return -1; }
+    return B64URL_DEC[c as i64];
 }
 
 fn base64url_encode(src: const u8[:], out: u8[>..]&) {
@@ -465,6 +576,77 @@ fn jwt_verify_hs256(token: const u8[:], secret: const u8[:], now_sec: i64, paylo
         return false;
     }
     return true;
+}
+
+// Enterprise JWT verification with iss/aud validation and configurable clock-skew leeway.
+fn jwt_verify_hs256_strict(token: const u8[:], secret: const u8[:], now_sec: i64,
+                           expected_iss: const u8[:], expected_aud: const u8[:],
+                           leeway_sec: i64, payload_out: u8[>..]&) -> bool {
+    let pay_start = payload_out.len;
+    if !jwt_verify_hs256(token, secret, 0, payload_out) { return false; }
+    let pay_slice = payload_out[pay_start..];
+    var pr = json::reader(pay_slice);
+    var scratch: u8[>..] = [];
+    var exp_val: i64 = 0; var has_exp = false;
+    var nbf_val: i64 = 0; var has_nbf = false;
+    var iss_ok = expected_iss.len == 0;
+    var aud_ok = expected_aud.len == 0;
+    json::each_member(pr) { key =>
+        if key == "exp" {
+            exp_val = json::read_int(pr);
+            has_exp = true;
+        } else if key == "nbf" {
+            nbf_val = json::read_int(pr);
+            has_nbf = true;
+        } else if key == "iss" {
+            let v = json::read_string(pr, scratch);
+            if expected_iss.len > 0 && v == expected_iss { iss_ok = true; }
+        } else if key == "aud" {
+            let v = json::read_string(pr, scratch);
+            if expected_aud.len > 0 && v == expected_aud { aud_ok = true; }
+        } else {
+            json::skip(pr);
+        }
+    }
+    let lw = if leeway_sec > 0 { leeway_sec } else { 0 };
+    if !json::finish(pr) || !iss_ok || !aud_ok ||
+       (has_exp && now_sec > 0 && now_sec >= exp_val + lw) ||
+       (has_nbf && now_sec > 0 && now_sec + lw < nbf_val) {
+        payload_out.resize(pay_start);
+        return false;
+    }
+    return true;
+}
+
+// Zero-downtime secret rotation: tries primary secret first, then secondary/rotated secret.
+fn jwt_verify_hs256_rotated(token: const u8[:], primary_secret: const u8[:],
+                            previous_secret: const u8[:], now_sec: i64,
+                            payload_out: u8[>..]&) -> bool {
+    if jwt_verify_hs256(token, primary_secret, now_sec, payload_out) { return true; }
+    if previous_secret.len > 0 {
+        return jwt_verify_hs256(token, previous_secret, now_sec, payload_out);
+    }
+    return false;
+}
+
+// Enterprise hash-only API Key generator & constant-time verifier (never persist plaintext keys).
+fn api_key_generate(prefix: const u8[:], raw_key_out: u8[>..]&, sha256_hash_out: u8[>..]&) {
+    var rnd: u8[24] = [0; 24];
+    let _ = random_bytes(rnd[..]);
+    let start = raw_key_out.len;
+    if prefix.len > 0 {
+        raw_key_out.append(prefix);
+        raw_key_out.push('_');
+    }
+    hex_encode(rnd[..], raw_key_out);
+    sha256_hex(raw_key_out[start..], sha256_hash_out);
+}
+
+fn api_key_verify(raw_key: const u8[:], stored_sha256_hex: const u8[:]) -> bool {
+    if raw_key.len < 8 || stored_sha256_hex.len != 64 { return false; }
+    var actual_hex: u8[>..] = [];
+    sha256_hex(raw_key, actual_hex);
+    return ct_eq(actual_hex[..], stored_sha256_hex);
 }
 
 // HMAC-SHA256 signed cookies (`value.b64url_sig`), constant-time verified.
@@ -696,7 +878,7 @@ fn can_access(p: Principal, res: ResourceAcl, grants: const GrantEntry[:], right
 }
 
 // ---------------------------------------------------------------------------
-// Temporary Signed URLs (Laravel `URL::temporarySignedRoute` equivalent)
+// Temporary HMAC-Signed URLs with Expiry Verification
 // & Hierarchical API Scope RBAC (`*`, `resource:*`, `resource:action`)
 // ---------------------------------------------------------------------------
 
