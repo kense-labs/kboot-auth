@@ -64,6 +64,59 @@ fn test_jwt_and_pkce() {
     assert(kboot_auth::jwt_verify_hs256_rotated(tok_strict[..], "new-secret-v2", "old-secret-v1", 1700000050, rot_claims));
     assert(!kboot_auth::jwt_verify_hs256_rotated(tok_strict[..], "new-secret-v2", "other-secret", 1700000050, rot_claims));
 
+    // Empty secret rejected
+    assert(!kboot_auth::jwt_verify_hs256(tok[..], "", 1700000000, claims2));
+    // Escaped claim key bypass rejected ({"\u0065xp": 1})
+    var tok_esc: u8[>..] = [];
+    kboot_auth::jwt_sign_hs256("{\"sub\":\"u1\",\"\\u0065xp\":1}", "top-secret-key", tok_esc);
+    assert(!kboot_auth::jwt_verify_hs256(tok_esc[..], "top-secret-key", 1700000000, claims2));
+    // Strict mode: rejects missing exp, supports array aud
+    var tok_no_exp: u8[>..] = [];
+    kboot_auth::jwt_sign_hs256("{\"sub\":\"u1\",\"iss\":\"kense-auth\",\"aud\":\"kboot-api\"}", "old-secret-v1", tok_no_exp);
+    assert(!kboot_auth::jwt_verify_hs256_strict(tok_no_exp[..], "old-secret-v1", 1700000050, "kense-auth", "kboot-api", 10, sc));
+    var tok_arr_aud: u8[>..] = [];
+    kboot_auth::jwt_sign_hs256("{\"sub\":\"u1\",\"iss\":\"kense-auth\",\"aud\":[\"web\",\"kboot-api\"],\"exp\":1700000100}", "old-secret-v1", tok_arr_aud);
+    assert(kboot_auth::jwt_verify_hs256_strict(tok_arr_aud[..], "old-secret-v1", 1700000050, "kense-auth", "kboot-api", 10, sc));
+
+    // Multi-key JWT rotation ring (`kid` dispatch + revocation)
+    var ring = kboot_auth::JwtKeyRing { .. };
+    assert(kboot_auth::keyring_add(ring, "k-2026-q3", "secret-q3"));
+    assert(kboot_auth::keyring_add(ring, "k-2026-q4", "secret-q4"));
+    var ktok: u8[>..] = [];
+    assert(kboot_auth::jwt_sign_hs256_kid(
+        "{\"sub\":\"svc_1\",\"iss\":\"kense-idp\",\"aud\":[\"kboot\"],\"exp\":1800000000}",
+        "k-2026-q4", "secret-q4", ktok));
+    var got_kid: u8[>..] = [];
+    assert(kboot_auth::jwt_extract_kid(ktok[..], got_kid) && got_kid[..] == "k-2026-q4");
+    var kpay: u8[>..] = [];
+    assert(kboot_auth::jwt_verify_hs256_keyring(ktok[..], ring, 1700000000, "kense-idp", "kboot", 5, kpay));
+    assert(find(kpay[..], "\"sub\":\"svc_1\"") >= 0);
+    assert(kboot_auth::keyring_revoke(ring, "k-2026-q4"));
+    assert(!kboot_auth::jwt_verify_hs256_keyring(ktok[..], ring, 1700000000, "kense-idp", "kboot", 5, kpay));
+    // Reject overlong kid/secret without silent truncation + overflow-safe I64_MIN nbf leeway + fail-closed role_at_least
+    assert(!kboot_auth::keyring_add(ring, "01234567890123456789012345678901234567890123456789012345678901234", "sec"));
+    var tok_min_nbf: u8[>..] = [];
+    kboot_auth::jwt_sign_hs256("{\"sub\":\"u1\",\"nbf\":-9223372036854775808,\"exp\":1800000000}", "sec-min", tok_min_nbf);
+    assert(kboot_auth::jwt_verify_hs256_strict(tok_min_nbf[..], "sec-min", 1700000000, "", "", 60, sc));
+    assert(!kboot_auth::role_at_least("owner", "Admin"));
+    assert(!kboot_auth::role_at_least("viewer", "superadmin"));
+    assert(!kboot_auth::role_at_least("", ""));
+    assert(kboot_auth::role_at_least("admin", "member"));
+
+    // Signed URL parameter pollution bypass rejected
+    var polluted_url: u8[>..] = [];
+    kboot_auth::signed_url_create("/dl?expires=9999999999&id=1", 1000, "url-sec", polluted_url);
+    assert(kboot_auth::signed_url_verify(polluted_url[..], 900, "url-sec"));
+    assert(!kboot_auth::signed_url_verify(polluted_url[..], 1500, "url-sec"));
+
+    // CSRF cross-session colon delimiter forgery rejected
+    var csrf_tok: u8[>..] = [];
+    kboot_auth::csrf_generate("A:B", "csrf-sec", csrf_tok);
+    assert(kboot_auth::csrf_verify("A:B", csrf_tok[..], "csrf-sec"));
+    var forged_csrf: u8[>..] = [];
+    format(forged_csrf, "B:", csrf_tok[..]);
+    assert(!kboot_auth::csrf_verify("A", forged_csrf[..], "csrf-sec"));
+
     // Enterprise hash-only API key generation & constant-time verification
     var raw_key: u8[>..] = [];
     var key_hash: u8[>..] = [];
@@ -78,6 +131,58 @@ fn test_jwt_and_pkce() {
     assert(chal[..] == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
     assert(kboot_auth::pkce_verify("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", chal[..]));
 
+    // Pass-3 regressions: reject RFC 7515 'crit' header, '=' padded JWT segments, and non-unreserved PKCE verifiers
+    var crit_hdr_b64: u8[>..] = [];
+    kboot_auth::base64url_encode("{\"alg\":\"HS256\",\"crit\":[\"b64\"],\"b64\":false}", crit_hdr_b64);
+    var crit_pay_b64: u8[>..] = [];
+    kboot_auth::base64url_encode("{\"sub\":\"u1\"}", crit_pay_b64);
+    var crit_in: u8[>..] = [];
+    format(crit_in, crit_hdr_b64[..], ".", crit_pay_b64[..]);
+    let crit_mac = kboot_auth::hmac_sha256("super-secret", crit_in[..]);
+    var crit_sig: u8[>..] = [];
+    kboot_auth::base64url_encode(crit_mac[..], crit_sig);
+    var crit_jwt: u8[>..] = [];
+    format(crit_jwt, crit_in[..], ".", crit_sig[..]);
+    var crit_out: u8[>..] = [];
+    assert(!kboot_auth::jwt_verify_hs256(crit_jwt[..], "super-secret", 0, crit_out));
+
+    // '=' padded JWT segment rejected
+    var pad_in: u8[>..] = [];
+    format(pad_in, "eyJhbGciOiJIUzI1NiJ9==.", crit_pay_b64[..]);
+    let pad_mac = kboot_auth::hmac_sha256("super-secret", pad_in[..]);
+    var pad_sig: u8[>..] = [];
+    kboot_auth::base64url_encode(pad_mac[..], pad_sig);
+    var pad_jwt: u8[>..] = [];
+    format(pad_jwt, pad_in[..], ".", pad_sig[..]);
+    assert(!kboot_auth::jwt_verify_hs256(pad_jwt[..], "super-secret", 0, crit_out));
+
+    // PKCE verifier with CRLF / spaces rejected even if challenge matches
+    let bad_pkce = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n";
+    var bad_chal: u8[>..] = [];
+    kboot_auth::pkce_s256_challenge(bad_pkce, bad_chal);
+    assert(!kboot_auth::oauth_verify_pkce_exchange(bad_pkce, bad_chal[..], "S256"));
+
+    // Pass-4 regressions: HMAC domain separation (cookie cannot forge JWT or CSRF), negative now_sec, signed_url fragment rejection
+    var forged_jwt_cookie: u8[>..] = [];
+    var forged_pay_b64: u8[>..] = [];
+    kboot_auth::base64url_encode("{\"sub\":\"admin\",\"exp\":9999999999}", forged_pay_b64);
+    var fake_jwt_in: u8[>..] = [];
+    format(fake_jwt_in, kboot_auth::JWT_HS256_STD_HDR, ".", forged_pay_b64[..]);
+    kboot_auth::cookie_sign(fake_jwt_in[..], "super-secret", forged_jwt_cookie);
+    var forged_out: u8[>..] = [];
+    assert(!kboot_auth::jwt_verify_hs256(forged_jwt_cookie[..], "super-secret", 1700000000, forged_out));
+    // Valid JWT must also not pass cookie_verify
+    var real_jwt: u8[>..] = [];
+    kboot_auth::jwt_sign_hs256("{\"sub\":\"u1\",\"exp\":100}", "super-secret", real_jwt);
+    assert(!kboot_auth::cookie_verify(real_jwt[..], "super-secret", forged_out));
+    // Negative now_sec rejected in jwt_verify_hs256
+    assert(!kboot_auth::jwt_verify_hs256(real_jwt[..], "super-secret", -1, forged_out));
+    // Fragment rejected in signed_url_create / signed_url_verify
+    var bad_surl: u8[>..] = [];
+    kboot_auth::signed_url_create("/dl#top", 1800000000, "super-secret", bad_surl);
+    assert(bad_surl.len == 0);
+    assert(!kboot_auth::signed_url_verify("/dl#top?expires=1800000000&signature=0000000000000000000000000000000000000000000000000000000000000000", 1700000000, "super-secret"));
+
     // Pairing code & token masking
     var code: u8[>..] = [];
     kboot_auth::generate_pairing_code(code);
@@ -88,22 +193,123 @@ fn test_jwt_and_pkce() {
 }
 
 fn test_access_policy_gate() {
-    let owner = kboot_auth::Principal { kind: kboot_auth::PrincipalKind.Human, email: "alice@kense.ai", role: "owner", .. };
-    let bob = kboot_auth::Principal { kind: kboot_auth::PrincipalKind.Human, email: "bob@kense.ai", role: "member", .. };
-    let alice_bot = kboot_auth::Principal { kind: kboot_auth::PrincipalKind.Agent, agent_name: "claude-a", owner_email: "alice@kense.ai", .. };
-    let bob_bot = kboot_auth::Principal { kind: kboot_auth::PrincipalKind.Agent, agent_name: "codex-b", owner_email: "bob@kense.ai", .. };
+    let owner = kboot_auth::Principal { kind: kboot_auth::PrincipalKind.Human, email: "alice@kense.ai", role: "owner", workspace_id: "ws_1", .. };
+    let bob = kboot_auth::Principal { kind: kboot_auth::PrincipalKind.Human, email: "bob@kense.ai", role: "member", workspace_id: "ws_1", .. };
+    let alice_bot = kboot_auth::Principal { kind: kboot_auth::PrincipalKind.Agent, agent_name: "claude-a", owner_email: "alice@kense.ai", workspace_id: "ws_1", .. };
+    let bob_bot = kboot_auth::Principal { kind: kboot_auth::PrincipalKind.Agent, agent_name: "codex-b", owner_email: "bob@kense.ai", workspace_id: "ws_1", .. };
+    let other_ws_user = kboot_auth::Principal { kind: kboot_auth::PrincipalKind.Human, email: "eve@other.ai", role: "owner", workspace_id: "ws_2", .. };
+    let empty_human = kboot_auth::Principal { kind: kboot_auth::PrincipalKind.Human, email: "", role: "viewer", workspace_id: "ws_1", .. };
 
-    let priv_doc = kboot_auth::ResourceAcl { owner_kind: "human", owner_id: "alice@kense.ai", owner_email: "alice@kense.ai", visibility: "private" };
-    let grants: kboot_auth::GrantEntry[1] = [
+    let priv_doc = kboot_auth::ResourceAcl { owner_kind: "human", owner_id: "alice@kense.ai", owner_email: "alice@kense.ai", visibility: "private", workspace_id: "ws_1" };
+    let pub_doc = kboot_auth::ResourceAcl { owner_kind: "human", owner_id: "alice@kense.ai", owner_email: "alice@kense.ai", visibility: "public", workspace_id: "ws_1" };
+    let grants: kboot_auth::GrantEntry[2] = [
         kboot_auth::GrantEntry { grantee_kind: "human", grantee_id: "bob@kense.ai", can_read: true, can_act: false, can_share: false },
+        kboot_auth::GrantEntry { grantee_kind: "human", grantee_id: "", can_read: true, can_act: true, can_share: false },
     ];
 
     assert(kboot_auth::can_access(owner, priv_doc, grants[..], kboot_auth::Right.Act));
+    assert(kboot_auth::can_access(owner, priv_doc, grants[..], kboot_auth::Right.Admin));
     assert(kboot_auth::can_access(alice_bot, priv_doc, grants[..], kboot_auth::Right.Act)); // inherits owner
+    assert(!kboot_auth::can_access(alice_bot, priv_doc, grants[..], kboot_auth::Right.Admin)); // agent cannot inherit Admin
     assert(kboot_auth::can_access(bob, priv_doc, grants[..], kboot_auth::Right.Read));
     assert(!kboot_auth::can_access(bob, priv_doc, grants[..], kboot_auth::Right.Act));
     assert(kboot_auth::can_access(bob_bot, priv_doc, grants[..], kboot_auth::Right.Read)); // inherits bob's read grant
     assert(!kboot_auth::can_access(bob_bot, priv_doc, grants[..], kboot_auth::Right.Act));
+    // Cross-workspace & empty-ID bypass blocked
+    assert(!kboot_auth::can_access(other_ws_user, pub_doc, grants[..], kboot_auth::Right.Read));
+    assert(!kboot_auth::can_access(empty_human, priv_doc, grants[..], kboot_auth::Right.Read));
+
+    // Wave-1 coverage: hex_decode (upper/lower/invalid), long HMAC key (>64B), multi-block SHA-256,
+    // JWT bad header/claims/sig, keyring overwrite & invalid kid, short mask_secret, empty agent_name
+    var hex_out: u8[>..] = [];
+    assert(kboot_auth::hex_decode("4A6f686E", hex_out) && hex_out[..] == "John");
+    assert(!kboot_auth::hex_decode("4A6", hex_out));
+    assert(!kboot_auth::hex_decode("4G", hex_out));
+
+    let long_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let long_mac = kboot_auth::hmac_sha256(long_key, "payload");
+    assert(long_mac.len == 32);
+    var st = kboot_auth::Sha256 { .. };
+    kboot_auth::sha256_update(st, "0123456789abcdef0123456789abcdef");
+    kboot_auth::sha256_update(st, "0123456789abcdef0123456789abcdef0123456789");
+    let st_dig = kboot_auth::sha256_final(st);
+    assert(st_dig == kboot_auth::sha256("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"));
+
+    var b64_pad: u8[>..] = [];
+    assert(kboot_auth::base64url_decode("YQ==", b64_pad) && b64_pad[..] == "a");
+
+    var bad_hdr_tok: u8[>..] = [];
+    kboot_auth::base64url_encode("{\"alg\":\"RS256\"}", bad_hdr_tok);
+    bad_hdr_tok.push('.');
+    kboot_auth::base64url_encode("{\"sub\":\"u1\"}", bad_hdr_tok);
+    let bh_mac = kboot_auth::hmac_sha256("sec", bad_hdr_tok[..]);
+    bad_hdr_tok.push('.');
+    kboot_auth::base64url_encode(bh_mac[..], bad_hdr_tok);
+    var bad_pay: u8[>..] = [];
+    assert(!kboot_auth::jwt_verify_hs256(bad_hdr_tok[..], "sec", 100, bad_pay));
+
+    var bad_clm_tok: u8[>..] = [];
+    kboot_auth::jwt_sign_hs256("{\"exp\":\"notnum\"}", "sec", bad_clm_tok);
+    assert(!kboot_auth::jwt_verify_hs256(bad_clm_tok[..], "sec", 100, bad_pay));
+
+    var good_tok: u8[>..] = [];
+    kboot_auth::jwt_sign_hs256("{\"sub\":\"u1\",\"exp\":9999999999}", "sec", good_tok);
+    good_tok[good_tok.len - 1] = if good_tok[good_tok.len - 1] == 'A' { 'B' } else { 'A' };
+    assert(!kboot_auth::jwt_verify_hs256(good_tok[..], "sec", 100, bad_pay));
+
+    var kr = kboot_auth::JwtKeyRing { .. };
+    assert(kboot_auth::keyring_add(kr, "k1", "secret-1"));
+    var old_tok: u8[>..] = [];
+    assert(kboot_auth::jwt_sign_hs256_kid("{\"sub\":\"u1\",\"exp\":999}", "k1", "secret-1", old_tok));
+    var kpay: u8[>..] = [];
+    assert(kboot_auth::jwt_verify_hs256_keyring(old_tok[..], kr, 100, "", "", 0, kpay));
+    assert(kboot_auth::keyring_add(kr, "k1", "secret-1-rotated"));
+    // Pass-5 regression: rotating kid evicts old secret from HMAC cache and rejects old token
+    assert(!kboot_auth::jwt_verify_hs256_keyring(old_tok[..], kr, 100, "", "", 0, kpay));
+    var ktok: u8[>..] = [];
+    assert(kboot_auth::jwt_sign_hs256_kid("{\"sub\":\"u1\",\"exp\":999}", "k1", "secret-1-rotated", ktok));
+    assert(kboot_auth::jwt_verify_hs256_keyring(ktok[..], kr, 100, "", "", 0, kpay));
+    var surl: u8[>..] = [];
+    kboot_auth::signed_url_create("/dl/f.bin", 500, "url-sec", surl);
+    assert(!kboot_auth::signed_url_verify(surl[..], -1, "url-sec"));
+    assert(kboot_auth::signed_url_verify(surl[..], 100, "url-sec"));
+    assert(!kboot_auth::jwt_verify_hs256_keyring("not.a.jwt", kr, 100, "", "", 0, kpay));
+    var kr_bad: u8[>..] = [];
+    kboot_auth::base64url_encode("{\"alg\":\"HS256\",\"kid\":123}", kr_bad);
+    kr_bad.append(".e30.AAAA");
+    assert(!kboot_auth::jwt_verify_hs256_keyring(kr_bad[..], kr, 100, "", "", 0, kpay));
+    var kr_dup: u8[>..] = [];
+    kboot_auth::base64url_encode("{\"alg\":\"HS256\",\"k\\u0069d\":\"k1\"}", kr_dup);
+    kr_dup.append(".e30.AAAA");
+    assert(!kboot_auth::jwt_verify_hs256_keyring(kr_dup[..], kr, 100, "", "", 0, kpay));
+
+    var short_mask: u8[>..] = [];
+    kboot_auth::mask_secret("abc", short_mask);
+    assert(short_mask[..] == "****");
+
+    let empty_agent = kboot_auth::Principal { kind: kboot_auth::PrincipalKind.Agent, agent_name: "", .. };
+    var ag_grants: kboot_auth::GrantEntry[1] = [kboot_auth::GrantEntry {
+        grantee_kind: "agent",
+        grantee_id: "",
+        can_read: true,
+        ..
+    }];
+    assert(!kboot_auth::can_access(empty_agent, priv_doc, ag_grants[..], kboot_auth::Right.Read));
+
+    // Fluent UFCS JwtKeyRing & Principal authorization chaining
+    var fkr = kboot_auth::JwtKeyRing { .. };
+    fkr.add("fk1", "fsecret-1").add("fk2", "fsecret-2").revoke("fk1");
+    var ftok: u8[>..] = [];
+    assert(kboot_auth::jwt_sign_hs256_kid("{\"sub\":\"u2\",\"exp\":999}", "fk2", "fsecret-2", ftok));
+    var fpay: u8[>..] = [];
+    assert(fkr.verify_hs256(ftok[..], 100, "", "", 0, fpay));
+
+    let adm = kboot_auth::Principal { kind: kboot_auth::PrincipalKind.Human, email: "adm@k.dev", role: "admin", workspace_id: "ws1", .. };
+    let res_acl = kboot_auth::ResourceAcl { owner_kind: "human", owner_id: "adm@k.dev", workspace_id: "ws1", .. };
+    let no_grants: kboot_auth::GrantEntry[0] = [];
+    assert(adm.has_role("member") && adm.can_read(res_acl, no_grants[..]) && adm.can_act(res_acl, no_grants[..]) && adm.can_share(res_acl, no_grants[..]) && adm.can_admin(res_acl, no_grants[..]));
+    assert(adm.authorize(res_acl, no_grants[..], kboot_auth::Right.Admin).is_ok());
+    assert(empty_agent.authorize(res_acl, no_grants[..], kboot_auth::Right.Read).is_err());
 }
 
 fn main() {

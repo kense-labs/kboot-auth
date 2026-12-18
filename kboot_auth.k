@@ -207,17 +207,6 @@ fn u32x8_to_be32(words: const u32[8]&) -> u8[32] {
     return out;
 }
 
-fn sha256_compress_one_32(mid: const Sha256&, msg32: const u8[32]&) -> u8[32] {
-    var mw: u32[8] = [0; 8];
-    for i in 8 {
-        let j = i * 4;
-        mw[i] = ((msg32[j] as u32) << 24) | ((msg32[j + 1] as u32) << 16) |
-                ((msg32[j + 2] as u32) << 8) | msg32[j + 3];
-    }
-    let res = sha256_compress_mid_u32x8(mid.h, mw);
-    return u32x8_to_be32(res);
-}
-
 fn sha256(data: const u8[:]) -> u8[32] {
     var st = Sha256 { .. };
     sha256_update(st, data);
@@ -280,19 +269,24 @@ struct HmacCacheSlot {
 
 var g_hmac_cache: HmacCacheSlot[8] = [HmacCacheSlot { .. }; 8];
 var g_hmac_next: i32 = 0;
-var g_hmac_lock_mem: u64 = 0;
+var g_hmac_lock_buf: u8[16] = [0; 16];
+
+fn hmac_lock_ptr() -> u64 {
+    return (ffi::slice_ptr(g_hmac_lock_buf[..]) + 7) & 0xFFFFFFFFFFFFFFF8;
+}
 
 fn hmac_lock_acquire() {
-    if g_hmac_lock_mem == 0 {
-        g_hmac_lock_mem = ffi::alloc(8);
-        ffi::atomic_store_i64(g_hmac_lock_mem, 0);
-    }
-    while !ffi::atomic_cas_i64(g_hmac_lock_mem, 0, 1) {}
+    let p = hmac_lock_ptr();
+    while !ffi::atomic_cas_i64(p, 0, 1) {}
 }
 
 fn hmac_lock_release() {
-    if g_hmac_lock_mem != 0 {
-        ffi::atomic_store_i64(g_hmac_lock_mem, 0);
+    ffi::atomic_store_i64(hmac_lock_ptr(), 0);
+}
+
+fn fill_secure_random(out: u8[:]) {
+    if !random_bytes(out) {
+        abort("kboot_auth: OS CSPRNG random_bytes failed");
     }
 }
 
@@ -305,32 +299,48 @@ fn auth_fnv1a(s: const u8[:]) -> u64 {
     return if h == 0 { 1 } else { h };
 }
 
+var g_hmac_evict_epoch: u64 = 0;
+
 fn hmac_sha256_cached_ctx(key: const u8[:]) -> HmacSha256Ctx {
     if key.len <= 64 {
         let kh = auth_fnv1a(key);
         hmac_lock_acquire();
         for i in 8 {
-            if g_hmac_cache[i].active && g_hmac_cache[i].hash == kh && g_hmac_cache[i].key[..] == key {
+            if g_hmac_cache[i].active && g_hmac_cache[i].hash == kh && ct_eq(g_hmac_cache[i].key[..], key) {
                 let hit = g_hmac_cache[i].ctx;
                 hmac_lock_release();
                 return hit;
             }
         }
+        let ep = g_hmac_evict_epoch;
         hmac_lock_release();
         let fresh = hmac_sha256_init(key);
         hmac_lock_acquire();
-        let slot = g_hmac_next & 7;
-        g_hmac_next = (g_hmac_next + 1) & 7;
-        g_hmac_cache[slot] = HmacCacheSlot {
-            active: true,
-            hash: kh,
-            key: kboot_ddd::clip(key, 64),
-            ctx: fresh,
-        };
+        if g_hmac_evict_epoch == ep {
+            let slot = g_hmac_next & 7;
+            g_hmac_next = (g_hmac_next + 1) & 7;
+            g_hmac_cache[slot] = HmacCacheSlot {
+                active: true,
+                hash: kh,
+                key: kboot_ddd::clip(key, 64),
+                ctx: fresh,
+            };
+        }
         hmac_lock_release();
         return fresh;
     }
     return hmac_sha256_init(key);
+}
+
+fn hmac_cache_evict(key: const u8[:]) {
+    hmac_lock_acquire();
+    g_hmac_evict_epoch += 1;
+    for i in 8 {
+        if g_hmac_cache[i].active && ct_eq(g_hmac_cache[i].key[..], key) {
+            g_hmac_cache[i] = HmacCacheSlot { .. };
+        }
+    }
+    hmac_lock_release();
 }
 
 fn hmac_sha256(key: const u8[:], msg: const u8[:]) -> u8[32] {
@@ -371,12 +381,13 @@ fn pbkdf2_sha256_block1(password: const u8[:], salt: const u8[:], iterations: i6
 }
 
 fn password_hash(password: const u8[:], iterations: i64, out: u8[>..]&) {
+    let iters = clamp(iterations, 1, 1000000);
     var salt_raw: u8[16] = [0; 16];
-    let _ = random_bytes(salt_raw[..]);
+    fill_secure_random(salt_raw[..]);
     var salt_hex: u8[>..] = [];
     hex_encode(salt_raw[..], salt_hex);
-    let dk = pbkdf2_sha256_block1(password, salt_hex[..], iterations);
-    format(out, "pbkdf2_sha256$", iterations, "$", salt_hex[..], "$");
+    let dk = pbkdf2_sha256_block1(password, salt_hex[..], iters);
+    format(out, "pbkdf2_sha256$", iters, "$", salt_hex[..], "$");
     hex_encode(dk[..], out);
 }
 
@@ -446,9 +457,15 @@ fn base64url_encode(src: const u8[:], out: u8[>..]&) {
 
 fn base64url_decode(src: const u8[:], out: u8[>..]&) -> bool {
     var n = src.len;
-    while n > 0 && src[n - 1] == '=' { n -= 1; }
+    var eq_pad: i64 = 0;
+    while n > 0 && src[n - 1] == '=' {
+        n -= 1;
+        eq_pad += 1;
+    }
+    if eq_pad > 2 { return false; }
     let rem = n & 3;
     if rem == 1 { return false; }
+    if eq_pad > 0 && ((rem == 0) || (rem + eq_pad != 4)) { return false; }
     let start_len = out.len;
     var i: i64 = 0;
     while i + 4 <= n {
@@ -466,14 +483,14 @@ fn base64url_decode(src: const u8[:], out: u8[>..]&) -> bool {
     if rem == 2 {
         let a = b64url_val(src[i]);
         let b = b64url_val(src[i + 1]);
-        if (a | b) < 0 { out.resize(start_len); return false; }
+        if (a | b) < 0 || (b & 0x0F) != 0 { out.resize(start_len); return false; }
         let v = ((a as u32) << 18) | ((b as u32) << 12);
         out.push(((v >> 16) & 0xFF) as! u8);
     } else if rem == 3 {
         let a = b64url_val(src[i]);
         let b = b64url_val(src[i + 1]);
         let c = b64url_val(src[i + 2]);
-        if (a | b | c) < 0 { out.resize(start_len); return false; }
+        if (a | b | c) < 0 || (c & 0x03) != 0 { out.resize(start_len); return false; }
         let v = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6);
         out.push(((v >> 16) & 0xFF) as! u8);
         out.push(((v >> 8) & 0xFF) as! u8);
@@ -500,6 +517,7 @@ fn pkce_verify(verifier: const u8[:], challenge: const u8[:]) -> bool {
 let JWT_HS256_STD_HDR = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
 
 fn jwt_sign_hs256(payload_json: const u8[:], secret: const u8[:], out: u8[>..]&) {
+    if secret.len == 0 { return; }
     let start = out.len;
     out.append(JWT_HS256_STD_HDR);
     out.push('.');
@@ -510,6 +528,7 @@ fn jwt_sign_hs256(payload_json: const u8[:], secret: const u8[:], out: u8[>..]&)
 }
 
 fn jwt_verify_hs256(token: const u8[:], secret: const u8[:], now_sec: i64, payload_out: u8[>..]&) -> bool {
+    if secret.len == 0 || now_sec < 0 { return false; }
     let d1 = find(token, ".");
     if d1 <= 0 { return false; }
     let rest = token[d1 + 1..];
@@ -528,25 +547,38 @@ fn jwt_verify_hs256(token: const u8[:], secret: const u8[:], now_sec: i64, paylo
 
     let hdr_b64 = token[..d1];
     let pay_b64 = rest[..d2];
+    // RFC 7515 §2: strict unpadded Base64url segments only
+    if find(hdr_b64, "=") >= 0 || find(pay_b64, "=") >= 0 || find(sig_b64, "=") >= 0 { return false; }
 
     if hdr_b64 != JWT_HS256_STD_HDR {
         var hdr_json: u8[>..] = [];
         if !base64url_decode(hdr_b64, hdr_json) { return false; }
         var alg_ok = false;
+        var alg_seen = false;
+        var hdr_bad = false;
         var hr = json::reader(hdr_json[..]);
         var scratch: u8[>..] = [];
         json::each_member(hr) { key =>
-            if key == "alg" {
+            if find(key, "\\") >= 0 {
+                hdr_bad = true;
+                json::skip(hr);
+            } else if key == "crit" {
+                // RFC 7515 §4.1.11: must reject JWS with unsupported critical header extensions
+                hdr_bad = true;
+                json::skip(hr);
+            } else if key == "alg" {
+                if alg_seen { hdr_bad = true; }
+                alg_seen = true;
                 let v = json::read_string(hr, scratch);
-                if v == "HS256" { alg_ok = true; }
+                alg_ok = (v == "HS256");
             } else {
                 json::skip(hr);
             }
         }
-        if !json::finish(hr) || !alg_ok { return false; }
+        if !json::finish(hr) || hdr_bad || !alg_ok { return false; }
     }
 
-    // Decode payload and check exp/nbf if present
+    // Decode payload and check exp/nbf if present (reject escaped/duplicate claim keys)
     let pay_start = payload_out.len;
     if !base64url_decode(pay_b64, payload_out) {
         payload_out.resize(pay_start);
@@ -558,18 +590,24 @@ fn jwt_verify_hs256(token: const u8[:], secret: const u8[:], now_sec: i64, paylo
     var has_exp = false;
     var nbf_val: i64 = 0;
     var has_nbf = false;
+    var claim_bad = false;
     json::each_member(pr) { key =>
-        if key == "exp" {
+        if find(key, "\\") >= 0 {
+            claim_bad = true;
+            json::skip(pr);
+        } else if key == "exp" {
+            if has_exp { claim_bad = true; }
             exp_val = json::read_int(pr);
             has_exp = true;
         } else if key == "nbf" {
+            if has_nbf { claim_bad = true; }
             nbf_val = json::read_int(pr);
             has_nbf = true;
         } else {
             json::skip(pr);
         }
     }
-    if !json::finish(pr) ||
+    if !json::finish(pr) || claim_bad ||
        (has_exp && now_sec > 0 && now_sec >= exp_val) ||
        (has_nbf && now_sec > 0 && now_sec < nbf_val) {
         payload_out.resize(pay_start);
@@ -578,10 +616,11 @@ fn jwt_verify_hs256(token: const u8[:], secret: const u8[:], now_sec: i64, paylo
     return true;
 }
 
-// Enterprise JWT verification with iss/aud validation and configurable clock-skew leeway.
+// Enterprise JWT verification with iss/aud validation, mandatory exp, and overflow-safe leeway.
 fn jwt_verify_hs256_strict(token: const u8[:], secret: const u8[:], now_sec: i64,
                            expected_iss: const u8[:], expected_aud: const u8[:],
                            leeway_sec: i64, payload_out: u8[>..]&) -> bool {
+    if secret.len == 0 || now_sec <= 0 { return false; }
     let pay_start = payload_out.len;
     if !jwt_verify_hs256(token, secret, 0, payload_out) { return false; }
     let pay_slice = payload_out[pay_start..];
@@ -589,40 +628,173 @@ fn jwt_verify_hs256_strict(token: const u8[:], secret: const u8[:], now_sec: i64
     var scratch: u8[>..] = [];
     var exp_val: i64 = 0; var has_exp = false;
     var nbf_val: i64 = 0; var has_nbf = false;
+    var iss_seen = false; var aud_seen = false;
     var iss_ok = expected_iss.len == 0;
     var aud_ok = expected_aud.len == 0;
+    var claim_bad = false;
     json::each_member(pr) { key =>
-        if key == "exp" {
+        if find(key, "\\") >= 0 {
+            claim_bad = true;
+            json::skip(pr);
+        } else if key == "exp" {
+            if has_exp { claim_bad = true; }
             exp_val = json::read_int(pr);
             has_exp = true;
         } else if key == "nbf" {
+            if has_nbf { claim_bad = true; }
             nbf_val = json::read_int(pr);
             has_nbf = true;
         } else if key == "iss" {
-            let v = json::read_string(pr, scratch);
-            if expected_iss.len > 0 && v == expected_iss { iss_ok = true; }
+            if iss_seen { claim_bad = true; }
+            iss_seen = true;
+            if expected_iss.len > 0 {
+                let v = json::read_string(pr, scratch);
+                iss_ok = (v == expected_iss);
+            } else {
+                json::skip(pr);
+            }
         } else if key == "aud" {
-            let v = json::read_string(pr, scratch);
-            if expected_aud.len > 0 && v == expected_aud { aud_ok = true; }
+            if aud_seen { claim_bad = true; }
+            aud_seen = true;
+            if expected_aud.len > 0 {
+                if json::peek(pr) == '[' {
+                    var matched = false;
+                    json::each_element(pr) {
+                        let v = json::read_string(pr, scratch);
+                        if v == expected_aud { matched = true; }
+                    }
+                    aud_ok = matched;
+                } else {
+                    let v = json::read_string(pr, scratch);
+                    aud_ok = (v == expected_aud);
+                }
+            } else {
+                json::skip(pr);
+            }
         } else {
             json::skip(pr);
         }
     }
-    let lw = if leeway_sec > 0 { leeway_sec } else { 0 };
-    if !json::finish(pr) || !iss_ok || !aud_ok ||
-       (has_exp && now_sec > 0 && now_sec >= exp_val + lw) ||
-       (has_nbf && now_sec > 0 && now_sec + lw < nbf_val) {
+    let lw = clamp(leeway_sec, 0, 86400);
+    let expired = !has_exp || (now_sec - lw >= exp_val);
+    let not_yet = has_nbf && nbf_val > (kboot_ddd::I64_MIN_VAL + lw) && (now_sec < nbf_val - lw);
+    if !json::finish(pr) || claim_bad || !iss_ok || !aud_ok || expired || not_yet {
         payload_out.resize(pay_start);
         return false;
     }
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Multi-Key JWT Rotation Ring (`kid` Header Dispatch, RFC 7515 §4.1.4)
+// ---------------------------------------------------------------------------
+
+struct JwtKeyEntry {
+    kid: u8[..63] = "",
+    secret: u8[..127] = "",
+    active: bool = true,
+}
+
+root struct JwtKeyRing {
+    keys: JwtKeyEntry[>..<] = [],
+}
+
+fn keyring_add(ring: JwtKeyRing&, kid: const u8[:], secret: const u8[:]) -> bool {
+    if kid.len == 0 || kid.len > 63 || secret.len == 0 || secret.len > 127 { return false; }
+    for i in ring.keys.len {
+        if ring.keys[i].kid[..] == kid {
+            hmac_cache_evict(ring.keys[i].secret[..]);
+            ring.keys[i].secret = secret;
+            ring.keys[i].active = true;
+            return true;
+        }
+    }
+    ring.keys.push(JwtKeyEntry { kid: kid, secret: secret, active: true });
+    return true;
+}
+
+fn keyring_revoke(ring: JwtKeyRing&, kid: const u8[:]) -> bool {
+    if kid.len == 0 || kid.len > 63 { return false; }
+    for i in ring.keys.len {
+        if ring.keys[i].kid[..] == kid {
+            hmac_cache_evict(ring.keys[i].secret[..]);
+            ring.keys[i].secret = "";
+            ring.keys[i].active = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Extract `kid` from a JWT protected header without trusting unverified claims (for key-ring lookup).
+fn jwt_extract_kid(token: const u8[:], kid_out: u8[>..]&) -> bool {
+    kid_out.clear();
+    let d1 = find(token, ".");
+    if d1 <= 0 || find(token[..d1], "=") >= 0 { return false; }
+    var hdr_json: u8[>..] = [];
+    if !base64url_decode(token[..d1], hdr_json) { return false; }
+    var hr = json::reader(hdr_json[..]);
+    var scratch: u8[>..] = [];
+    var seen = false;
+    var bad = false;
+    json::each_member(hr) { key =>
+        if find(key, "\\") >= 0 {
+            bad = true;
+            json::skip(hr);
+        } else if key == "kid" {
+            if seen { bad = true; }
+            seen = true;
+            kid_out.clear();
+            let v = json::read_string(hr, scratch);
+            kid_out.append(v);
+        } else {
+            json::skip(hr);
+        }
+    }
+    if !json::finish(hr) || bad || !seen {
+        kid_out.clear();
+        return false;
+    }
+    return true;
+}
+
+// Sign an HS256 JWT including a `kid` header for multi-key rotation.
+fn jwt_sign_hs256_kid(payload_json: const u8[:], kid: const u8[:], secret: const u8[:], out: u8[>..]&) -> bool {
+    if kid.len == 0 || secret.len == 0 { return false; }
+    var hdr: u8[>..] = [];
+    hdr.append("{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":");
+    json::format_string(hdr, kid);
+    hdr.push('}');
+    let start = out.len;
+    base64url_encode(hdr[..], out);
+    out.push('.');
+    base64url_encode(payload_json, out);
+    let mac = hmac_sha256(secret, out[start..]);
+    out.push('.');
+    base64url_encode(mac[..], out);
+    return true;
+}
+
+// Verify an HS256 JWT by looking up its header `kid` in `ring` (strict iss/aud/exp/leeway enforcement).
+fn jwt_verify_hs256_keyring(token: const u8[:], ring: const JwtKeyRing&, now_sec: i64,
+                            expected_iss: const u8[:], expected_aud: const u8[:],
+                            leeway_sec: i64, payload_out: u8[>..]&) -> bool {
+    var kid: u8[>..] = [];
+    if !jwt_extract_kid(token, kid) || kid.len == 0 { return false; }
+    for i in ring.keys.len {
+        if ring.keys[i].active && ring.keys[i].kid[..] == kid[..] {
+            return jwt_verify_hs256_strict(token, ring.keys[i].secret[..], now_sec,
+                                           expected_iss, expected_aud, leeway_sec, payload_out);
+        }
+    }
+    return false;
+}
+
 // Zero-downtime secret rotation: tries primary secret first, then secondary/rotated secret.
 fn jwt_verify_hs256_rotated(token: const u8[:], primary_secret: const u8[:],
                             previous_secret: const u8[:], now_sec: i64,
                             payload_out: u8[>..]&) -> bool {
-    if jwt_verify_hs256(token, primary_secret, now_sec, payload_out) { return true; }
+    if primary_secret.len > 0 && jwt_verify_hs256(token, primary_secret, now_sec, payload_out) { return true; }
     if previous_secret.len > 0 {
         return jwt_verify_hs256(token, previous_secret, now_sec, payload_out);
     }
@@ -632,7 +804,7 @@ fn jwt_verify_hs256_rotated(token: const u8[:], primary_secret: const u8[:],
 // Enterprise hash-only API Key generator & constant-time verifier (never persist plaintext keys).
 fn api_key_generate(prefix: const u8[:], raw_key_out: u8[>..]&, sha256_hash_out: u8[>..]&) {
     var rnd: u8[24] = [0; 24];
-    let _ = random_bytes(rnd[..]);
+    fill_secure_random(rnd[..]);
     let start = raw_key_out.len;
     if prefix.len > 0 {
         raw_key_out.append(prefix);
@@ -649,15 +821,22 @@ fn api_key_verify(raw_key: const u8[:], stored_sha256_hex: const u8[:]) -> bool 
     return ct_eq(actual_hex[..], stored_sha256_hex);
 }
 
-// HMAC-SHA256 signed cookies (`value.b64url_sig`), constant-time verified.
+// HMAC-SHA256 signed cookies (`value.b64url_sig`), domain-separated & constant-time verified.
+let COOKIE_HMAC_DOMAIN = "kboot:cookie:v1:";
+
 fn cookie_sign(value: const u8[:], secret: const u8[:], out: u8[>..]&) {
+    if secret.len == 0 { return; }
+    var mac_in: u8[>..] = [];
+    mac_in.append(COOKIE_HMAC_DOMAIN);
+    mac_in.append(value);
     out.append(value);
     out.push('.');
-    let sig = hmac_sha256(secret, value);
+    let sig = hmac_sha256(secret, mac_in[..]);
     base64url_encode(sig[..], out);
 }
 
 fn cookie_verify(signed_val: const u8[:], secret: const u8[:], val_out: u8[>..]&) -> bool {
+    if secret.len == 0 { return false; }
     // Find last '.' so value itself may contain dots
     var dot: i64 = -1;
     for i in signed_val.len {
@@ -666,7 +845,10 @@ fn cookie_verify(signed_val: const u8[:], secret: const u8[:], val_out: u8[>..]&
     if dot <= 0 || dot + 1 >= signed_val.len { return false; }
     let val = signed_val[..dot];
     let sig_b64 = signed_val[dot + 1..];
-    let expected = hmac_sha256(secret, val);
+    var mac_in: u8[>..] = [];
+    mac_in.append(COOKIE_HMAC_DOMAIN);
+    mac_in.append(val);
+    let expected = hmac_sha256(secret, mac_in[..]);
     var exp_b64: u8[>..] = [];
     base64url_encode(expected[..], exp_b64);
     if !ct_eq(exp_b64[..], sig_b64) { return false; }
@@ -681,7 +863,7 @@ fn cookie_verify(signed_val: const u8[:], secret: const u8[:], val_out: u8[>..]&
 fn generate_token(prefix: const u8[:], n_bytes: i64, out: u8[>..]&) {
     let clamped = clamp(n_bytes, 8, 64);
     var raw: u8[64] = [0; 64];
-    let _ = random_bytes(raw[..clamped]);
+    fill_secure_random(raw[..clamped]);
     if prefix.len > 0 { out.append(prefix); }
     hex_encode(raw[..clamped], out);
 }
@@ -690,7 +872,7 @@ fn generate_token(prefix: const u8[:], n_bytes: i64, out: u8[>..]&) {
 fn generate_pairing_code(out: u8[>..]&) {
     let alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 32 chars
     var raw: u8[8] = [0; 8];
-    let _ = random_bytes(raw[..]);
+    fill_secure_random(raw[..]);
     for i in 8 {
         if i == 4 { out.push('-'); }
         out.push(alphabet[(raw[i] & 31) as i64]);
@@ -715,17 +897,21 @@ fn pat_generate(prefix: const u8[:], token_out: u8[>..]&, hash_out: u8[>..]&) {
 }
 
 fn pat_verify(plaintext_token: const u8[:], stored_sha256_hex: const u8[:]) -> bool {
+    if plaintext_token.len == 0 || stored_sha256_hex.len != 64 { return false; }
     var computed: u8[>..] = [];
     sha256_hex(plaintext_token, computed);
     return ct_eq(computed[..], stored_sha256_hex);
 }
 
-// HMAC-SHA256 stateless CSRF token bound to a session ID (`nonce.mac`), verified in constant time.
+// HMAC-SHA256 stateless CSRF token bound to a session ID (`nonce.mac`), domain-separated, length-prefixed & constant-time verified.
+let CSRF_HMAC_DOMAIN = "kboot:csrf:v1:";
+
 fn csrf_generate(session_id: const u8[:], secret: const u8[:], out: u8[>..]&) {
+    if session_id.len == 0 || secret.len == 0 { return; }
     var nonce: u8[>..] = [];
     generate_token("", 16, nonce);
     var msg: u8[>..] = [];
-    format(msg, session_id, ":", nonce[..]);
+    format(msg, CSRF_HMAC_DOMAIN, session_id.len, ":", session_id, ":", nonce[..]);
     let mac = hmac_sha256(secret, msg[..]);
     out.append(nonce[..]);
     out.push('.');
@@ -733,12 +919,16 @@ fn csrf_generate(session_id: const u8[:], secret: const u8[:], out: u8[>..]&) {
 }
 
 fn csrf_verify(session_id: const u8[:], token: const u8[:], secret: const u8[:]) -> bool {
+    if session_id.len == 0 || secret.len == 0 { return false; }
     let dot = find(token, ".");
-    if dot <= 0 || dot + 1 >= token.len { return false; }
+    if dot != 32 || dot + 1 >= token.len { return false; }
     let nonce = token[..dot];
+    for c in nonce {
+        if hex_nibble(c) < 0 { return false; }
+    }
     let sig = token[dot + 1..];
     var msg: u8[>..] = [];
-    format(msg, session_id, ":", nonce);
+    format(msg, CSRF_HMAC_DOMAIN, session_id.len, ":", session_id, ":", nonce);
     let mac = hmac_sha256(secret, msg[..]);
     var expected: u8[>..] = [];
     base64url_encode(mac[..], expected);
@@ -753,6 +943,12 @@ fn oauth_issue_code(out: u8[>..]&) {
 fn oauth_verify_pkce_exchange(code_verifier: const u8[:], code_challenge: const u8[:],
                               method: const u8[:]) -> bool {
     if code_verifier.len < 43 || code_verifier.len > 128 { return false; }
+    // RFC 7636 §4.1: code_verifier must contain only unreserved chars [A-Za-z0-9\-._~]
+    for c in code_verifier {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~';
+        if !ok { return false; }
+    }
     if method != "S256" { return false; }
     return pkce_verify(code_verifier, code_challenge);
 }
@@ -789,6 +985,7 @@ struct ResourceAcl {
     owner_id: u8[..127] = "",
     owner_email: u8[..127] = "",
     visibility: u8[..15] = "private", // private | public
+    workspace_id: u8[..63] = "",
 }
 
 struct GrantEntry {
@@ -808,7 +1005,8 @@ fn role_rank(role: const u8[:]) -> i32 {
 }
 
 fn role_at_least(role: const u8[:], min_role: const u8[:]) -> bool {
-    return role_rank(role) >= role_rank(min_role);
+    let min_r = role_rank(min_role);
+    return min_r > 0 && role_rank(role) >= min_r;
 }
 
 fn grant_allows(g: GrantEntry, r: Right) -> bool {
@@ -820,51 +1018,69 @@ fn grant_allows(g: GrantEntry, r: Right) -> bool {
     };
 }
 
-// Evaluate unified resource permission:
-//   1. Machine caller without agent identity -> legacy workspace-wide allow
-//   2. Owner (or human owner of owning agent) -> allow
-//   3. Visibility == "public" and caller is in workspace -> allow Read
-//   4. Matching direct grant (human/agent) -> allow requested right
-//   5. Agent inherits its human owner's ownership & grants
+// Evaluate unified resource permission (strict workspace tenant isolation):
+//   0. Deny Anonymous; require matching non-empty workspace_id between Principal and ResourceAcl
+//   1. Machine caller without agent identity in same workspace -> workspace-wide allow
+//   2. Workspace admin/owner role -> allow Right.Admin (and lower rights) within same workspace
+//   3. Owner (or human owner of owning agent) -> allow (non-Admin for agents; Admin requires human owner or admin role)
+//   4. Visibility == "public" inside same workspace -> allow Read
+//   5. Matching direct non-empty grant (human/agent/everyone) -> allow requested right
+//   6. Agent inherits its human owner's ownership & grants (within same workspace)
 fn can_access(p: Principal, res: ResourceAcl, grants: const GrantEntry[:], right: Right) -> bool {
-    let is_machine = match p.kind { Machine => true, _ => false };
-    if is_machine { return true; }
-
     let is_anon = match p.kind { Anonymous => true, _ => false };
     if is_anon { return false; }
 
+    // Fail-closed multi-tenant isolation: both principal and resource must belong to the same non-empty workspace
+    if p.workspace_id.len == 0 || res.workspace_id.len == 0 || p.workspace_id[..] != res.workspace_id[..] {
+        return false;
+    }
+
+    let is_machine = match p.kind { Machine => true, _ => false };
+    if is_machine {
+        return p.agent_name.len == 0;
+    }
+
     let is_human = match p.kind { Human => true, _ => false };
     let is_agent = match p.kind { Agent => true, _ => false };
+    let is_admin_right = match right { Admin => true, _ => false };
+
+    // Workspace admin/owner has administrative access within their own workspace
+    if is_human && role_at_least(p.role[..], "admin") {
+        return true;
+    }
 
     // 1. Direct ownership check
     if is_human && p.email.len > 0 {
-        if res.owner_kind[..] == "human" && res.owner_id[..] == p.email[..] { return true; }
+        if res.owner_kind[..] == "human" && res.owner_id.len > 0 && res.owner_id[..] == p.email[..] { return true; }
         if res.owner_email.len > 0 && res.owner_email[..] == p.email[..] { return true; }
     }
-    if is_agent && p.agent_name.len > 0 {
-        if res.owner_kind[..] == "agent" && res.owner_id[..] == p.agent_name[..] { return true; }
+    if is_agent && p.agent_name.len > 0 && !is_admin_right {
+        if res.owner_kind[..] == "agent" && res.owner_id.len > 0 && res.owner_id[..] == p.agent_name[..] { return true; }
         // Agent inherits its human owner's ownership
-        if p.owner_email.len > 0 && (res.owner_id[..] == p.owner_email[..] || res.owner_email[..] == p.owner_email[..]) {
+        if p.owner_email.len > 0 &&
+           ((res.owner_kind[..] == "human" && res.owner_id.len > 0 && res.owner_id[..] == p.owner_email[..]) ||
+            (res.owner_email.len > 0 && res.owner_email[..] == p.owner_email[..])) {
             return true;
         }
     }
 
-    // 2. Public read inside workspace
+    // 2. Public read inside same workspace
     let is_read = match right { Read => true, _ => false };
     if is_read && res.visibility[..] == "public" {
         return true;
     }
 
-    // 3. Explicit grants (including agent inheriting its owner's human grants)
+    // 3. Explicit grants (require non-empty IDs to prevent empty-string auth bypass)
     for g in grants {
         if !grant_allows(g, right) { continue; }
+        if g.grantee_id.len == 0 { continue; }
         if g.grantee_kind[..] == "group" && g.grantee_id[..] == "everyone" {
             return true;
         }
-        if is_human && g.grantee_kind[..] == "human" && g.grantee_id[..] == p.email[..] {
+        if is_human && p.email.len > 0 && g.grantee_kind[..] == "human" && g.grantee_id[..] == p.email[..] {
             return true;
         }
-        if is_agent {
+        if is_agent && p.agent_name.len > 0 {
             if g.grantee_kind[..] == "agent" && g.grantee_id[..] == p.agent_name[..] {
                 return true;
             }
@@ -882,7 +1098,19 @@ fn can_access(p: Principal, res: ResourceAcl, grants: const GrantEntry[:], right
 // & Hierarchical API Scope RBAC (`*`, `resource:*`, `resource:action`)
 // ---------------------------------------------------------------------------
 
+fn rfind_str(hay: const u8[:], needle: const u8[:]) -> i64 {
+    if needle.len == 0 || needle.len > hay.len { return -1; }
+    var i = hay.len - needle.len;
+    while i >= 0 {
+        if hay[i..i + needle.len] == needle { return i; }
+        if i == 0 { break; }
+        i -= 1;
+    }
+    return -1;
+}
+
 fn signed_url_create(path_and_query: const u8[:], expires_sec: i64, secret: const u8[:], out: u8[>..]&) {
+    if secret.len == 0 || path_and_query.len == 0 || find(path_and_query, "#") >= 0 { return; }
     let sep = if find(path_and_query, "?") >= 0 { "&" } else { "?" };
     var unsigned_url: u8[>..] = [];
     format(unsigned_url, path_and_query, sep, "expires=", expires_sec);
@@ -892,24 +1120,30 @@ fn signed_url_create(path_and_query: const u8[:], expires_sec: i64, secret: cons
 }
 
 fn signed_url_verify(full_url: const u8[:], now_sec: i64, secret: const u8[:]) -> bool {
-    let sig_pos = find(full_url, "&signature=");
+    if secret.len == 0 || now_sec < 0 || find(full_url, "#") >= 0 { return false; }
+    // Always bind to the trailing &signature= and verify HMAC before parsing expiry
+    let sig_pos = rfind_str(full_url, "&signature=");
     if sig_pos <= 0 { return false; }
     let unsigned_part = full_url[..sig_pos];
     let provided_sig = full_url[sig_pos + 11..];
     if provided_sig.len != 64 { return false; }
 
-    var exp_pos = find(unsigned_part, "?expires=");
-    if exp_pos < 0 { exp_pos = find(unsigned_part, "&expires="); }
-    if exp_pos < 0 { return false; }
-    let exp_rest = unsigned_part[exp_pos + 9..];
-    let amp = find(exp_rest, "&");
-    let exp_str = if amp < 0 { exp_rest } else { exp_rest[..amp] };
-    let exp_val, ok = parse_int(exp_str, 10);
-    if !ok || exp_val < now_sec { return false; }
-
     var expected_sig: u8[>..] = [];
     hmac_sha256_hex(secret, unsigned_part, expected_sig);
-    return ct_eq(expected_sig[..], provided_sig);
+    if !ct_eq(expected_sig[..], provided_sig) { return false; }
+
+    // Parse ONLY the trailing ?expires= or &expires= parameter directly preceding &signature=
+    let last_q = rfind_str(unsigned_part, "?expires=");
+    let last_a = rfind_str(unsigned_part, "&expires=");
+    let exp_pos = if last_a > last_q { last_a } else { last_q };
+    if exp_pos < 0 { return false; }
+    let exp_str = unsigned_part[exp_pos + 9..];
+    if exp_str.len == 0 || find(exp_str, "&") >= 0 { return false; }
+    for c in exp_str {
+        if c < '0' || c > '9' { return false; }
+    }
+    let exp_val, ok = parse_int(exp_str, 10);
+    return ok && exp_val >= now_sec;
 }
 
 // Check if a comma-separated list of granted scopes satisfies `required` (e.g. "orders:write").
@@ -932,4 +1166,49 @@ fn scopes_allow(granted_csv: const u8[:], required: const u8[:]) -> bool {
         pos = end + 1;
     }
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// Fluent UFCS Chaining API (`JwtKeyRing&`, `Principal`)
+// ---------------------------------------------------------------------------
+
+fn add(ring: JwtKeyRing&, kid: const u8[:], secret: const u8[:]) -> JwtKeyRing& {
+    let _ = keyring_add(ring, kid, secret);
+    return ring;
+}
+
+fn revoke(ring: JwtKeyRing&, kid: const u8[:]) -> JwtKeyRing& {
+    let _ = keyring_revoke(ring, kid);
+    return ring;
+}
+
+fn verify_hs256(ring: const JwtKeyRing&, token: const u8[:], now_sec: i64,
+                expected_iss: const u8[:], expected_aud: const u8[:],
+                leeway_sec: i64, payload_out: u8[>..]&) -> bool {
+    return jwt_verify_hs256_keyring(token, ring, now_sec, expected_iss, expected_aud, leeway_sec, payload_out);
+}
+
+fn has_role(p: Principal, min_role: const u8[:]) -> bool {
+    return role_at_least(p.role[..], min_role);
+}
+
+fn can_read(p: Principal, res: ResourceAcl, grants: const GrantEntry[:]) -> bool {
+    return can_access(p, res, grants, Right.Read);
+}
+
+fn can_act(p: Principal, res: ResourceAcl, grants: const GrantEntry[:]) -> bool {
+    return can_access(p, res, grants, Right.Act);
+}
+
+fn can_share(p: Principal, res: ResourceAcl, grants: const GrantEntry[:]) -> bool {
+    return can_access(p, res, grants, Right.Share);
+}
+
+fn can_admin(p: Principal, res: ResourceAcl, grants: const GrantEntry[:]) -> bool {
+    return can_access(p, res, grants, Right.Admin);
+}
+
+fn authorize(p: Principal, res: ResourceAcl, grants: const GrantEntry[:], right: Right) -> kboot_ddd::DomainError {
+    if can_access(p, res, grants, right) { return kboot_ddd::ok_err(); }
+    return kboot_ddd::err_forbidden("access denied for requested resource right");
 }
