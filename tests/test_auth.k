@@ -312,9 +312,88 @@ fn test_access_policy_gate() {
     assert(empty_agent.authorize(res_acl, no_grants[..], kboot_auth::Right.Read).is_err());
 }
 
+fn test_es256_jwks_and_project_policy_gate() {
+    var priv1: u8[32] = [0; 32];
+    var pub1: u8[65] = [0; 65];
+    assert(kboot_auth::es256_keygen(priv1[..], pub1[..]));
+
+    var priv2: u8[32] = [0; 32];
+    var pub2: u8[65] = [0; 65];
+    assert(kboot_auth::es256_keygen(priv2[..], pub2[..]));
+
+    var tok: u8[>..] = [];
+    let claims = "{\"sub\":\"usr_1\",\"iss\":\"https://auth.kense.local\",\"aud\":\"kense-api\",\"exp\":2000,\"nbf\":100}";
+    assert(kboot_auth::jwt_sign_es256("ec-k1", claims, priv1[..], tok));
+
+    // Direct ES256 verification
+    var out_pay: u8[>..] = [];
+    assert(kboot_auth::jwt_verify_es256(tok[..], pub1[..], 500, "https://auth.kense.local", "kense-api", 0, out_pay));
+    assert(find(out_pay, "\"sub\":\"usr_1\"") >= 0);
+    // Wrong key, expired time, wrong audience, and tampered token MUST fail
+    assert(!kboot_auth::jwt_verify_es256(tok[..], pub2[..], 500, "https://auth.kense.local", "kense-api", 0, out_pay));
+    assert(!kboot_auth::jwt_verify_es256(tok[..], pub1[..], 2500, "https://auth.kense.local", "kense-api", 0, out_pay));
+    assert(!kboot_auth::jwt_verify_es256(tok[..], pub1[..], 500, "https://auth.kense.local", "wrong-aud", 0, out_pay));
+    var hs_tok: u8[>..] = [];
+    assert(kboot_auth::jwt_sign_hs256_kid(claims, "ec-k1", "some-secret", hs_tok));
+    assert(!kboot_auth::jwt_verify_es256(hs_tok[..], pub1[..], 500, "https://auth.kense.local", "kense-api", 0, out_pay));
+
+    // RFC 7517 JWKS export -> reload roundtrip -> verify -> revoke
+    var pub_ring = kboot_auth::JwksKeyRing { .. };
+    assert(kboot_auth::jwks_add_es256(pub_ring, "ec-k1", pub1[..]));
+    assert(kboot_auth::jwks_add_es256(pub_ring, "ec-k2", pub2[..]));
+    var jwks_json: u8[>..] = [];
+    kboot_auth::jwks_export_json(pub_ring, jwks_json);
+    assert(find(jwks_json, "\"crv\":\"P-256\"") >= 0 && find(jwks_json, "\"kid\":\"ec-k1\"") >= 0);
+
+    var loaded_ring = kboot_auth::JwksKeyRing { .. };
+    assert(kboot_auth::jwks_load_json(loaded_ring, jwks_json[..]) == 2);
+    out_pay.clear();
+    assert(kboot_auth::jwt_verify_es256_jwks(tok[..], loaded_ring, 500, "https://auth.kense.local", "kense-api", 0, out_pay));
+    assert(kboot_auth::jwks_revoke(loaded_ring, "ec-k1"));
+    assert(!kboot_auth::jwt_verify_es256_jwks(tok[..], loaded_ring, 500, "https://auth.kense.local", "kense-api", 0, out_pay));
+
+    // Epoch-fenced Kense OS ProjectPolicyGate (orgA/app vs orgB/app isolation + revocation)
+    var gate = kboot_auth::ProjectPolicyGate { .. };
+    assert(kboot_auth::policy_gate_grant(gate, "orgA", "app", "alice", kboot_auth::Right.Act));
+    assert(kboot_auth::policy_gate_grant(gate, "orgB", "app", "bob", kboot_auth::Right.Admin));
+
+    let sc_a = kboot_ddd::project_scope_new("orgA", "app", "alice", 1);
+    let sc_cross = kboot_ddd::project_scope_new("orgB", "app", "alice", 1);
+    assert(kboot_auth::policy_gate_authorize(gate, sc_a, kboot_auth::Right.Act).is_ok());
+    assert(kboot_auth::policy_gate_authorize(gate, sc_a, kboot_auth::Right.Admin).http_status() == 403);
+    assert(kboot_auth::policy_gate_authorize(gate, sc_cross, kboot_auth::Right.Read).http_status() == 403);
+
+    // Revoking alice bumps policy_epoch -> stale tabs (epoch=1) immediately rejected!
+    assert(kboot_auth::policy_gate_revoke(gate, "orgA", "app", "alice") == 1);
+    assert(gate.policy_epoch == 2);
+    assert(kboot_auth::policy_gate_authorize(gate, sc_a, kboot_auth::Right.Read).http_status() == 409);
+    let sc_a_new = kboot_ddd::project_scope_new("orgA", "app", "alice", 2);
+    assert(kboot_auth::policy_gate_authorize(gate, sc_a_new, kboot_auth::Right.Read).http_status() == 403);
+
+    // P2: KVault OPS-01 ServiceCredentialRing (dual-key grace window, CAS, no truncation, no reuse)
+    var cring = kboot_auth::cred_ring_init("kbill.meter", "k1", "secret-v1-alpha", 10000);
+    var mkid: u8[>..] = [];
+    assert(kboot_auth::cred_ring_verify(cring, "secret-v1-alpha", 1000, mkid) && mkid[..] == "k1");
+    // Stale CAS version rejected; grace truncation rejected; same key reuse rejected
+    assert(kboot_auth::cred_ring_rotate(cring, 99, "k2", "secret-v2-beta", 10000, 2000) == kboot_auth::CRED_ROT_CAS_CONFLICT);
+    assert(kboot_auth::cred_ring_rotate(cring, 1, "k2", "secret-v2-beta", 500, 2000) == kboot_auth::CRED_ROT_GRACE_TRUNCATED);
+    assert(kboot_auth::cred_ring_rotate(cring, 1, "k2", "secret-v1-alpha", 10000, 2000) == kboot_auth::CRED_ROT_KEY_REUSED);
+    // Valid rotation to k2 with 10s grace window [2000, 12000)
+    assert(kboot_auth::cred_ring_rotate(cring, 1, "k2", "secret-v2-beta", 10000, 2000) == kboot_auth::CRED_ROT_OK);
+    // Both k1 and k2 valid during grace window
+    assert(kboot_auth::cred_ring_verify(cring, "secret-v1-alpha", 5000, mkid) && mkid[..] == "k1");
+    assert(kboot_auth::cred_ring_verify(cring, "secret-v2-beta", 5000, mkid) && mkid[..] == "k2");
+    // Once grace expires at 12000, k1 immediately rejected while k2 stays valid!
+    assert(!kboot_auth::cred_ring_verify(cring, "secret-v1-alpha", 12000, mkid));
+    assert(kboot_auth::cred_ring_verify(cring, "secret-v2-beta", 12000, mkid) && mkid[..] == "k2");
+    // Rotating back to historical retired key k1 MUST be rejected!
+    assert(kboot_auth::cred_ring_rotate(cring, 2, "k3", "secret-v1-alpha", 10000, 13000) == kboot_auth::CRED_ROT_KEY_REUSED);
+}
+
 fn main() {
     test_sha256_hmac_pbkdf2();
     test_jwt_and_pkce();
     test_access_policy_gate();
+    test_es256_jwks_and_project_policy_gate();
     print("kboot_auth tests passed");
 }

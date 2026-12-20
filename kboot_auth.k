@@ -9,6 +9,7 @@ import os;
 import ffi;
 import base64;
 import json;
+import crypto;
 import kboot_ddd;
 
 // ---------------------------------------------------------------------------
@@ -1211,4 +1212,516 @@ fn can_admin(p: Principal, res: ResourceAcl, grants: const GrantEntry[:]) -> boo
 fn authorize(p: Principal, res: ResourceAcl, grants: const GrantEntry[:], right: Right) -> kboot_ddd::DomainError {
     if can_access(p, res, grants, right) { return kboot_ddd::ok_err(); }
     return kboot_ddd::err_forbidden("access denied for requested resource right");
+}
+
+// ---------------------------------------------------------------------------
+// Pure-K ES256 (ECDSA P-256) JWT, RFC 7517 JWK/JWKS KeyRing & Project Policy Gate
+// Built directly on `stdlib/crypto.k` (zero C shims, zero OpenSSL).
+// ---------------------------------------------------------------------------
+
+fn es256_keygen(priv32_out: u8[:], pub65_out: u8[:]) -> bool {
+    if priv32_out.len != 32 || pub65_out.len != 65 { return false; }
+    var sec1: u8[121] = [0; 121];
+    if !crypto::p256_keygen_sec1(sec1[..]) { return false; }
+    for i in 32 { priv32_out[i] = sec1[7 + i]; }
+    for i in 65 { pub65_out[i] = sec1[56 + i]; }
+    secure_zero(sec1[..]);
+    return true;
+}
+
+fn es256_der_read_padded32(der: const u8[:], pos: i64&, out32: u8[:]) -> bool {
+    if der.len - pos < 3 || der[pos] != 0x02 { return false; }
+    let sz = der[pos + 1] as i64;
+    pos += 2;
+    if sz < 1 || sz > 33 || sz > der.len - pos || der[pos] >= 0x80 { return false; }
+    let end = pos + sz;
+    if der[pos] == 0x00 && sz > 1 {
+        if der[pos + 1] < 0x80 { return false; }
+        pos += 1;
+    }
+    let blen = end - pos;
+    if blen < 1 || blen > 32 { return false; }
+    for i in 32 { out32[i] = 0; }
+    let zpad = 32 - blen;
+    for i in blen { out32[zpad + i] = der[pos + i]; }
+    pos = end;
+    return true;
+}
+
+fn es256_der_to_raw64(der: const u8[:], raw64_out: u8[:]) -> bool {
+    if raw64_out.len != 64 || der.len < 8 || der.len > 72 || der[0] != 0x30 || der[1] != der.len - 2 {
+        return false;
+    }
+    var pos: i64 = 2;
+    if !es256_der_read_padded32(der, pos, raw64_out[..32]) { return false; }
+    if !es256_der_read_padded32(der, pos, raw64_out[32..64]) { return false; }
+    return pos == der.len;
+}
+
+// Sign a JWT using ES256 (ECDSA P-256 + SHA-256, RFC 7518 64-byte raw r||s signature).
+fn jwt_sign_es256(kid: const u8[:], payload_json: const u8[:], priv32: const u8[:],
+                  token_out: u8[>..]&) -> bool {
+    if priv32.len != 32 || payload_json.len == 0 { return false; }
+    var pub65: u8[65] = [0; 65];
+    if !crypto::p256_public_from_secret(priv32, pub65[..]) { return false; }
+
+    var hdr: u8[>..] = [];
+    hdr.append("{\"alg\":\"ES256\",\"typ\":\"JWT\"");
+    if kid.len > 0 {
+        hdr.append(",\"kid\":");
+        json::format_string(hdr, kid);
+    }
+    hdr.push('}');
+
+    let start = token_out.len;
+    base64url_encode(hdr[..], token_out);
+    token_out.push('.');
+    base64url_encode(payload_json, token_out);
+    let signing_end = token_out.len;
+
+    var der_sig: u8[>..] = [];
+    if !crypto::p256_sign_der(priv32, pub65[..], token_out[start..signing_end], der_sig) {
+        token_out.resize(start);
+        return false;
+    }
+    var raw64: u8[64] = [0; 64];
+    if !es256_der_to_raw64(der_sig[..], raw64[..]) {
+        token_out.resize(start);
+        return false;
+    }
+    token_out.push('.');
+    base64url_encode(raw64[..], token_out);
+    return true;
+}
+
+// Verify an ES256 JWT strictly (alg pinned to ES256, crit rejected, exp/nbf/iss/aud enforced).
+fn jwt_verify_es256(token: const u8[:], pub65: const u8[:], now_sec: i64,
+                    expected_iss: const u8[:], expected_aud: const u8[:],
+                    leeway_sec: i64, payload_out: u8[>..]&) -> bool {
+    if pub65.len != 65 || pub65[0] != 0x04 || now_sec <= 0 { return false; }
+    let d1 = find(token, ".");
+    if d1 <= 0 { return false; }
+    let rest = token[d1 + 1..];
+    let d2 = find(rest, ".");
+    if d2 <= 0 { return false; }
+    let sig_start = d1 + 1 + d2 + 1;
+    if sig_start >= token.len { return false; }
+    let hdr_b64 = token[..d1];
+    let pay_b64 = rest[..d2];
+    let sig_b64 = token[sig_start..];
+    if find(sig_b64, ".") >= 0 { return false; }
+    if find(hdr_b64, "=") >= 0 || find(pay_b64, "=") >= 0 || find(sig_b64, "=") >= 0 { return false; }
+
+    var hdr_json: u8[>..] = [];
+    if !base64url_decode(hdr_b64, hdr_json) { return false; }
+    var alg_ok = false;
+    var alg_seen = false;
+    var hdr_bad = false;
+    var hr = json::reader(hdr_json[..]);
+    var scratch: u8[>..] = [];
+    json::each_member(hr) { key =>
+        if find(key, "\\") >= 0 || key == "crit" {
+            hdr_bad = true;
+            json::skip(hr);
+        } else if key == "alg" {
+            if alg_seen { hdr_bad = true; }
+            alg_seen = true;
+            let v = json::read_string(hr, scratch);
+            alg_ok = (v == "ES256");
+        } else {
+            json::skip(hr);
+        }
+    }
+    if !json::finish(hr) || hdr_bad || !alg_ok { return false; }
+
+    var sig_raw: u8[>..] = [];
+    if !base64url_decode(sig_b64, sig_raw) || sig_raw.len != 64 { return false; }
+    let signing_input = token[..d1 + 1 + d2];
+    if !crypto::p256_verify_raw(pub65, signing_input, sig_raw[..]) { return false; }
+
+    let pay_start = payload_out.len;
+    if !base64url_decode(pay_b64, payload_out) {
+        payload_out.resize(pay_start);
+        return false;
+    }
+    let pay_slice = payload_out[pay_start..];
+    var pr = json::reader(pay_slice);
+    var pscratch: u8[>..] = [];
+    var exp_val: i64 = 0; var has_exp = false;
+    var nbf_val: i64 = 0; var has_nbf = false;
+    var iss_seen = false; var aud_seen = false;
+    var iss_ok = expected_iss.len == 0;
+    var aud_ok = expected_aud.len == 0;
+    var claim_bad = false;
+    json::each_member(pr) { key =>
+        if find(key, "\\") >= 0 {
+            claim_bad = true;
+            json::skip(pr);
+        } else if key == "exp" {
+            if has_exp { claim_bad = true; }
+            exp_val = json::read_int(pr);
+            has_exp = true;
+        } else if key == "nbf" {
+            if has_nbf { claim_bad = true; }
+            nbf_val = json::read_int(pr);
+            has_nbf = true;
+        } else if key == "iss" {
+            if iss_seen { claim_bad = true; }
+            iss_seen = true;
+            if expected_iss.len > 0 {
+                let v = json::read_string(pr, pscratch);
+                iss_ok = (v == expected_iss);
+            } else { json::skip(pr); }
+        } else if key == "aud" {
+            if aud_seen { claim_bad = true; }
+            aud_seen = true;
+            if expected_aud.len > 0 {
+                if json::peek(pr) == '[' {
+                    json::each_element(pr) {
+                        let av = json::read_string(pr, pscratch);
+                        if av == expected_aud { aud_ok = true; }
+                    }
+                } else {
+                    let av = json::read_string(pr, pscratch);
+                    aud_ok = (av == expected_aud);
+                }
+            } else { json::skip(pr); }
+        } else {
+            json::skip(pr);
+        }
+    }
+    let eff_leeway = if leeway_sec < 0 { 0 } else if leeway_sec > 3600 { 3600 } else { leeway_sec };
+    if !json::finish(pr) || claim_bad || !has_exp || !iss_ok || !aud_ok ||
+       now_sec >= exp_val + eff_leeway || (has_nbf && now_sec + eff_leeway < nbf_val) {
+        payload_out.resize(pay_start);
+        return false;
+    }
+    return true;
+}
+
+struct JwksKeyEntry {
+    kid: u8[..63] = "",
+    pub65: u8[65] = [0; 65],
+    revoked: bool = false,
+    active: bool = false,
+}
+
+struct JwksKeyRing {
+    keys: JwksKeyEntry[16] = [JwksKeyEntry { .. }; 16],
+    count: i64 = 0,
+}
+
+fn jwks_add_es256(ring: JwksKeyRing&, kid: const u8[:], pub65: const u8[:]) -> bool {
+    if kid.len == 0 || kid.len > 63 || pub65.len != 65 || pub65[0] != 0x04 { return false; }
+    for i in ring.count {
+        if ring.keys[i].kid[..] == kid {
+            for j in 65 { ring.keys[i].pub65[j] = pub65[j]; }
+            ring.keys[i].revoked = false;
+            ring.keys[i].active = true;
+            return true;
+        }
+    }
+    if ring.count >= 16 { return false; }
+    let idx = ring.count;
+    ring.keys[idx].kid = kboot_ddd::clip(kid, 63);
+    for j in 65 { ring.keys[idx].pub65[j] = pub65[j]; }
+    ring.keys[idx].revoked = false;
+    ring.keys[idx].active = true;
+    ring.count += 1;
+    return true;
+}
+
+fn jwks_revoke(ring: JwksKeyRing&, kid: const u8[:]) -> bool {
+    for i in ring.count {
+        if ring.keys[i].kid[..] == kid {
+            ring.keys[i].revoked = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Export active non-revoked ES256 keys as RFC 7517 `/.well-known/jwks.json`.
+fn jwks_export_json(ring: const JwksKeyRing&, out: u8[>..]&) {
+    out.append("{\"keys\":[");
+    var emitted: i64 = 0;
+    for i in ring.count {
+        if !ring.keys[i].active || ring.keys[i].revoked { continue; }
+        if emitted > 0 { out.push(','); }
+        var xb64: u8[>..] = [];
+        var yb64: u8[>..] = [];
+        base64url_encode(ring.keys[i].pub65[1..33], xb64);
+        base64url_encode(ring.keys[i].pub65[33..65], yb64);
+        out.append("{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES256\",\"use\":\"sig\",\"kid\":");
+        json::format_string(out, ring.keys[i].kid[..]);
+        out.append(",\"x\":"); json::format_string(out, xb64[..]);
+        out.append(",\"y\":"); json::format_string(out, yb64[..]);
+        out.push('}');
+        emitted += 1;
+    }
+    out.append("]}");
+}
+
+// Parse RFC 7517 JWKS JSON and load valid EC P-256 public keys into `ring`.
+fn jwks_load_json(ring: JwksKeyRing&, jwks_json: const u8[:]) -> i64 {
+    var r = json::reader(jwks_json);
+    var loaded: i64 = 0;
+    var sbuf: u8[>..] = [];
+    json::each_member(r) { top_k =>
+        if top_k == "keys" && json::peek(r) == '[' {
+            json::each_element(r) {
+                var kty: u8[..15] = "";
+                var crv: u8[..15] = "";
+                var kid: u8[..63] = "";
+                var xb64: u8[..95] = "";
+                var yb64: u8[..95] = "";
+                json::each_member(r) { mk =>
+                    if mk == "kty" { kty = kboot_ddd::clip(json::read_string(r, sbuf), 15); }
+                    else if mk == "crv" { crv = kboot_ddd::clip(json::read_string(r, sbuf), 15); }
+                    else if mk == "kid" { kid = kboot_ddd::clip(json::read_string(r, sbuf), 63); }
+                    else if mk == "x" { xb64 = kboot_ddd::clip(json::read_string(r, sbuf), 95); }
+                    else if mk == "y" { yb64 = kboot_ddd::clip(json::read_string(r, sbuf), 95); }
+                    else { json::skip(r); }
+                }
+                if kty[..] == "EC" && crv[..] == "P-256" && kid.len > 0 && xb64.len > 0 && yb64.len > 0 {
+                    var xraw: u8[>..] = [];
+                    var yraw: u8[>..] = [];
+                    if base64url_decode(xb64[..], xraw) && base64url_decode(yb64[..], yraw) &&
+                       xraw.len == 32 && yraw.len == 32 {
+                        var pub65: u8[65] = [0; 65];
+                        pub65[0] = 0x04;
+                        for j in 32 {
+                            pub65[1 + j] = xraw[j];
+                            pub65[33 + j] = yraw[j];
+                        }
+                        if jwks_add_es256(ring, kid[..], pub65[..]) {
+                            loaded += 1;
+                        }
+                    }
+                }
+            }
+        } else {
+            json::skip(r);
+        }
+    }
+    if !json::finish(r) { return 0; }
+    return loaded;
+}
+
+fn jwt_verify_es256_jwks(token: const u8[:], ring: const JwksKeyRing&, now_sec: i64,
+                         expected_iss: const u8[:], expected_aud: const u8[:],
+                         leeway_sec: i64, payload_out: u8[>..]&) -> bool {
+    let d1 = find(token, ".");
+    if d1 <= 0 { return false; }
+    var hdr_json: u8[>..] = [];
+    if !base64url_decode(token[..d1], hdr_json) { return false; }
+    var kid: u8[..63] = "";
+    var hr = json::reader(hdr_json[..]);
+    var sbuf: u8[>..] = [];
+    json::each_member(hr) { k =>
+        if k == "kid" { kid = kboot_ddd::clip(json::read_string(hr, sbuf), 63); }
+        else { json::skip(hr); }
+    }
+    if !json::finish(hr) || kid.len == 0 { return false; }
+    for i in ring.count {
+        if ring.keys[i].active && !ring.keys[i].revoked && ring.keys[i].kid[..] == kid[..] {
+            return jwt_verify_es256(token, ring.keys[i].pub65[..], now_sec,
+                expected_iss, expected_aud, leeway_sec, payload_out);
+        }
+    }
+    return false;
+}
+
+// Epoch-Fenced Kense OS Project Policy Gate (`KPolicy` compatible)
+struct ProjectGrant {
+    org_id: u8[..63] = "",
+    project_id: u8[..63] = "",
+    actor_id: u8[..63] = "",
+    right: Right = Right.Read,
+    revoked: bool = false,
+}
+
+struct ProjectPolicyGate {
+    policy_epoch: i64 = 1,
+    grants: ProjectGrant[64] = [ProjectGrant { .. }; 64],
+    count: i64 = 0,
+}
+
+fn right_rank(r: Right) -> i32 {
+    if r == Right.Admin { return 4; }
+    if r == Right.Share { return 3; }
+    if r == Right.Act { return 2; }
+    return 1;
+}
+
+fn policy_gate_grant(gate: ProjectPolicyGate&, org_id: const u8[:], project_id: const u8[:],
+                     actor_id: const u8[:], right: Right) -> bool {
+    if !kboot_ddd::tenant_id_valid(org_id) || !kboot_ddd::tenant_id_valid(project_id) ||
+       !kboot_ddd::tenant_id_valid(actor_id) { return false; }
+    for i in gate.count {
+        if gate.grants[i].org_id[..] == org_id &&
+           gate.grants[i].project_id[..] == project_id &&
+           gate.grants[i].actor_id[..] == actor_id {
+            gate.grants[i].right = right;
+            gate.grants[i].revoked = false;
+            return true;
+        }
+    }
+    if gate.count >= 64 { return false; }
+    gate.grants[gate.count] = ProjectGrant {
+        org_id: kboot_ddd::clip(org_id, 63),
+        project_id: kboot_ddd::clip(project_id, 63),
+        actor_id: kboot_ddd::clip(actor_id, 63),
+        right: right,
+        revoked: false,
+    };
+    gate.count += 1;
+    return true;
+}
+
+// Revoke an actor's access to (org_id, project_id) and immediately bump policy_epoch to invalidate stale sessions.
+fn policy_gate_revoke(gate: ProjectPolicyGate&, org_id: const u8[:], project_id: const u8[:],
+                      actor_id: const u8[:]) -> i64 {
+    var revoked_n: i64 = 0;
+    for i in gate.count {
+        if gate.grants[i].org_id[..] == org_id &&
+           gate.grants[i].project_id[..] == project_id &&
+           gate.grants[i].actor_id[..] == actor_id &&
+           !gate.grants[i].revoked {
+            gate.grants[i].revoked = true;
+            revoked_n += 1;
+        }
+    }
+    if revoked_n > 0 { gate.policy_epoch += 1; }
+    return revoked_n;
+}
+
+// Fail-closed per-request project authorization check (enforces org/project boundary, revocation, and policy_epoch).
+fn policy_gate_authorize(gate: const ProjectPolicyGate&, scope: const kboot_ddd::ProjectScope&,
+                         required: Right) -> kboot_ddd::DomainError {
+    let ve = kboot_ddd::project_scope_validate(scope);
+    if kboot_ddd::is_err(ve) { return ve; }
+    if scope.actor_id.len == 0 {
+        return kboot_ddd::err_unauthorized("missing authenticated actor_id");
+    }
+    let ep_err = kboot_ddd::tenant_epoch_check(gate.policy_epoch, scope.policy_epoch);
+    if kboot_ddd::is_err(ep_err) { return ep_err; }
+    let need = right_rank(required);
+    for i in gate.count {
+        if !gate.grants[i].revoked &&
+           gate.grants[i].org_id[..] == scope.org_id[..] &&
+           gate.grants[i].project_id[..] == scope.project_id[..] &&
+           gate.grants[i].actor_id[..] == scope.actor_id[..] &&
+           right_rank(gate.grants[i].right) >= need {
+            return kboot_ddd::ok_err();
+        }
+    }
+    return kboot_ddd::err_forbidden("actor lacks required right in target org/project");
+}
+
+// ---------------------------------------------------------------------------
+// P2: KVault OPS-01 Zero-Restart Dual-Key Service Credential Rotation Ring
+// (Formally verified by specs/tla/ServiceCredentialRotation.tla)
+// ---------------------------------------------------------------------------
+
+const CRED_ROT_OK:              i32 = 1;
+const CRED_ROT_CAS_CONFLICT:    i32 = 2;
+const CRED_ROT_GRACE_TRUNCATED: i32 = 3;
+const CRED_ROT_KEY_REUSED:      i32 = 4;
+const CRED_ROT_INVALID:         i32 = 5;
+
+struct ServiceCredentialRing {
+    service_name: u8[..63] = "",
+    version: i64 = 0,
+    min_grace_ms: i64 = 30000,
+    active_kid: u8[..63] = "",
+    active_secret: u8[..127] = "",
+    prev_kid: u8[..63] = "",
+    prev_secret: u8[..127] = "",
+    has_prev: bool = false,
+    grace_until_ms: i64 = 0,
+    retired_hashes: u8[..64][16] = [""; 16],
+    retired_count: i32 = 0,
+}
+
+fn cred_ring_record_hash(ring: ServiceCredentialRing&, secret: const u8[:]) {
+    var h: u8[>..] = [];
+    sha256_hex(secret, h);
+    let slot = ring.retired_count % 16;
+    ring.retired_hashes[slot] = kboot_ddd::clip(h[..], 64);
+    if ring.retired_count < 16 { ring.retired_count += 1; }
+}
+
+fn cred_ring_is_reused(ring: const ServiceCredentialRing&, secret: const u8[:]) -> bool {
+    if ring.active_secret.len > 0 && ct_eq(ring.active_secret[..], secret) { return true; }
+    if ring.has_prev && ct_eq(ring.prev_secret[..], secret) { return true; }
+    var h: u8[>..] = [];
+    sha256_hex(secret, h);
+    for i in ring.retired_count {
+        if ct_eq(ring.retired_hashes[i][..], h[..]) { return true; }
+    }
+    return false;
+}
+
+fn cred_ring_init(service_name: const u8[:], kid: const u8[:], secret: const u8[:],
+                  min_grace_ms: i64 = 30000) -> ServiceCredentialRing {
+    var ring = ServiceCredentialRing {
+        service_name: kboot_ddd::clip(service_name, 63),
+        version: 1,
+        min_grace_ms: if min_grace_ms > 0 { min_grace_ms } else { 30000 },
+        active_kid: kboot_ddd::clip(kid, 63),
+        active_secret: kboot_ddd::clip(secret, 127),
+        ..
+    };
+    cred_ring_record_hash(ring, secret);
+    return ring;
+}
+
+// CAS-fenced dual-key rotation: forbids concurrent conflict, grace-window truncation, and historical key reuse.
+fn cred_ring_rotate(ring: ServiceCredentialRing&, expected_version: i64,
+                    new_kid: const u8[:], new_secret: const u8[:],
+                    grace_ms: i64, now_ms: i64) -> i32 {
+    if new_kid.len == 0 || new_secret.len < 8 || ring.version <= 0 {
+        return CRED_ROT_INVALID;
+    }
+    if ring.version != expected_version {
+        return CRED_ROT_CAS_CONFLICT;
+    }
+    if grace_ms < ring.min_grace_ms {
+        return CRED_ROT_GRACE_TRUNCATED;
+    }
+    let proposed_until = now_ms + grace_ms;
+    // Never truncate an active grace window from a prior rotation!
+    if ring.has_prev && now_ms < ring.grace_until_ms && proposed_until < ring.grace_until_ms {
+        return CRED_ROT_GRACE_TRUNCATED;
+    }
+    if cred_ring_is_reused(ring, new_secret) {
+        return CRED_ROT_KEY_REUSED;
+    }
+    ring.prev_kid = ring.active_kid;
+    ring.prev_secret = ring.active_secret;
+    ring.has_prev = true;
+    ring.grace_until_ms = proposed_until;
+    ring.active_kid = kboot_ddd::clip(new_kid, 63);
+    ring.active_secret = kboot_ddd::clip(new_secret, 127);
+    ring.version += 1;
+    cred_ring_record_hash(ring, new_secret);
+    return CRED_ROT_OK;
+}
+
+// Verify a presented service secret in constant time: active key always accepted; previous key accepted
+// strictly while `now_ms < grace_until_ms` and rejected immediately once the grace window expires.
+fn cred_ring_verify(ring: const ServiceCredentialRing&, presented_secret: const u8[:],
+                    now_ms: i64, matched_kid_out: u8[>..]&) -> bool {
+    matched_kid_out.clear();
+    if ring.version <= 0 || presented_secret.len == 0 { return false; }
+    if ring.active_secret.len > 0 && ct_eq(ring.active_secret[..], presented_secret) {
+        matched_kid_out.append(ring.active_kid[..]);
+        return true;
+    }
+    if ring.has_prev && now_ms < ring.grace_until_ms && ct_eq(ring.prev_secret[..], presented_secret) {
+        matched_kid_out.append(ring.prev_kid[..]);
+        return true;
+    }
+    return false;
 }
