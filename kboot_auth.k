@@ -16,10 +16,10 @@ import kboot_ddd;
 // Constant-Time Comparison & Hex Helpers
 // ---------------------------------------------------------------------------
 
-fn ct_eq(a: const u8[:], b: const u8[:]) -> bool {
-    if a.len != b.len { return false; }
+checkfree fn ct_eq(a: const u8[:], b: const u8[:]) -> bool {
+    guard a.len == b.len else { return false; }
     var diff: u8 = 0;
-    for i in a.len {
+    for i in 0..a.len {
         diff |= a[i] ^ b[i];
     }
     return diff == 0;
@@ -33,7 +33,7 @@ fn hex_encode(data: const u8[:], out: u8[>..]&) {
     }
 }
 
-fn hex_nibble(c: u8) -> i32 {
+checkfree fn hex_nibble(c: u8) -> i32 {
     if c >= '0' && c <= '9' { return (c - '0') as i32; }
     if c >= 'a' && c <= 'f' { return (c - 'a' + 10) as i32; }
     if c >= 'A' && c <= 'F' { return (c - 'A' + 10) as i32; }
@@ -427,8 +427,8 @@ let B64URL_DEC: i8[128] = [
     41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
 ];
 
-fn b64url_val(c: u8) -> i32 {
-    if c >= 128 { return -1; }
+checkfree fn b64url_val(c: u8) -> i32 {
+    guard c < 128 else { return -1; }
     return B64URL_DEC[c as i64];
 }
 
@@ -997,7 +997,7 @@ struct GrantEntry {
     can_share: bool = false,
 }
 
-fn role_rank(role: const u8[:]) -> i32 {
+checkfree fn role_rank(role: const u8[:]) -> i32 {
     if role == "owner" { return 40; }
     if role == "admin" { return 30; }
     if role == "member" { return 20; }
@@ -1005,12 +1005,12 @@ fn role_rank(role: const u8[:]) -> i32 {
     return 0;
 }
 
-fn role_at_least(role: const u8[:], min_role: const u8[:]) -> bool {
+checkfree fn role_at_least(role: const u8[:], min_role: const u8[:]) -> bool {
     let min_r = role_rank(min_role);
     return min_r > 0 && role_rank(role) >= min_r;
 }
 
-fn grant_allows(g: GrantEntry, r: Right) -> bool {
+checkfree fn grant_allows(g: GrantEntry, r: Right) -> bool {
     return match r {
         Read => g.can_read || g.can_act || g.can_share,
         Act => g.can_act,

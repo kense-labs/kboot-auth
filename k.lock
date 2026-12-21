@@ -1,5 +1,5 @@
 KLOCK	1
 project	kboot_auth	.	0.5.0	58a18e8b9c8454c9996ca3b8bf218a7d87daad7703b3bee4ded16f4967f91aaa
-git	kboot_ddd	https://github.com/kense-labs/kboot-ddd	0.5.0	b1b50ef92a05d0c3702945b229e84e00229702ce	41ef912613abd9d3c892e352e48cf0e0fab65398c3fb1cdb5106e6e99270c72a	main
+git	kboot_ddd	https://github.com/kense-labs/kboot-ddd	0.5.0	91d4077cff5293b33bfd49caf80df3d801a1994b	ac1dfd6dc57a2ed4ce970876b0f5becc2a0ed5b3bbc62f3ea8e790e70ed83733	main
 edge	0	1	run	main
-checksum	a225ae82ef42fcc82f0974ede47826ac0d1a01ee2d624cac924292c4f17eabfd
+checksum	8d7f9eb6c7c259b2d2f85069e90a449bc0649e9b748cd6b0e36667c4b7e2b031
