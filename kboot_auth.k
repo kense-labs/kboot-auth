@@ -13,9 +13,9 @@ import crypto;
 import crypto.ed25519;
 import kboot_ddd;
 import crypto.argon2;
-// ---------------------------------------------------------------------------
+import crypto.otp;
+import encoding.base32;
 // Constant-Time Comparison & Hex Helpers
-// ---------------------------------------------------------------------------
 
 checkfree fn ct_eq(a: const u8[:], b: const u8[:]) -> bool {
     guard a.len == b.len else { return false; }
@@ -2009,4 +2009,122 @@ fn password_verify_auto(password: const u8[:], stored: const u8[:]) -> bool {
 // upgraded to Argon2id on successful login.
 fn password_needs_rehash(stored: const u8[:]) -> bool {
     return !starts_with(stored, "$argon2id$v=19$");
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6238 TOTP MFA, Replay-Fenced Step Verification & Single-Use Recovery Codes
+// Formally verified by specs/tla/TotpReplayGuard.tla
+// ---------------------------------------------------------------------------
+
+// Generate a cryptographically random TOTP shared secret (default 20 bytes / 160-bit RFC 4226)
+// and emit both raw bytes and unpadded RFC 4648 Base32 encoding.
+fn totp_generate_secret(out_raw: u8[>..]&, out_b32: u8[>..]&, num_bytes: i64 = 20) -> bool {
+    out_raw.clear();
+    out_b32.clear();
+    if num_bytes < 16 || num_bytes > 64 { return false; }
+    for _ in num_bytes { out_raw.push(0); }
+    fill_secure_random(out_raw[..]);
+    base32::encode_nopad(out_raw[..], out_b32);
+    return out_b32.len > 0;
+}
+
+// Build an `otpauth://totp/<issuer>:<account>?secret=...` URI for authenticator apps.
+fn totp_provisioning_uri(issuer: const u8[:], account: const u8[:], secret_raw: const u8[:],
+                         out_uri: u8[>..]&, digits: i32 = 6, period: i64 = 30) -> bool {
+    out_uri.clear();
+    if issuer.len == 0 || account.len == 0 || secret_raw.len < 16 || digits < 6 || digits > 10 || period <= 0 {
+        return false;
+    }
+    otp::format_otpauth_uri(issuer, account, secret_raw, digits, period, otp::ALGO_SHA1, out_uri);
+    return out_uri.len > 0;
+}
+
+// Compute the formatted RFC 6238 TOTP code for `unix_sec`.
+fn totp_code(secret_raw: const u8[:], unix_sec: i64, out_code: u8[>..]&,
+             digits: i32 = 6, period: i64 = 30) -> bool {
+    out_code.clear();
+    if secret_raw.len == 0 || unix_sec < 0 || digits < 6 || digits > 10 || period <= 0 { return false; }
+    let c = otp::totp(secret_raw, unix_sec, period, digits, otp::ALGO_SHA1);
+    if c < 0 { return false; }
+    otp::format_code(c, digits, out_code);
+    return out_code.len == digits;
+}
+
+// Constant-time RFC 6238 TOTP verification with strict monotonic step-window replay fencing.
+// Rejects any code whose matching time-step `s <= last_used_step` (eliminates same-window replay
+// attacks) and advances `last_used_step = s` atomically upon acceptance.
+fn totp_verify_fenced(secret_raw: const u8[:], code: const u8[:], unix_sec: i64,
+                      last_used_step: i64&, skew: i64 = 1,
+                      digits: i32 = 6, period: i64 = 30) -> bool {
+    if secret_raw.len == 0 || period <= 0 || unix_sec < 0 || digits < 6 || digits > 10 || skew < 0 || skew > 5 {
+        return false;
+    }
+    if code.len != digits { return false; }
+    let base_step = unix_sec / period;
+    var matched_step: i64 = -1;
+    var delta = -skew;
+    while delta <= skew {
+        let s = base_step + delta;
+        if s >= 0 && s > last_used_step {
+            let expected = otp::hotp(secret_raw, s as u64, digits, otp::ALGO_SHA1);
+            if expected >= 0 {
+                var exp_buf: u8[>..] = [];
+                otp::format_code(expected, digits, exp_buf);
+                if ct_eq(exp_buf[..], code) && matched_step < 0 {
+                    matched_step = s;
+                }
+            }
+        }
+        delta += 1;
+    }
+    if matched_step > last_used_step {
+        last_used_step = matched_step;
+        return true;
+    }
+    return false;
+}
+
+// Generate `count` (1..16) single-use MFA recovery codes (`XXXX-XXXX` Base32-safe alphabet)
+// and emit their SHA-256 hex digests for safe database storage (plaintext shown once only).
+fn recovery_codes_generate(count: i32, plain_out: u8[..15][>..<]&, hashes_out: u8[..64][>..<]&) -> bool {
+    plain_out.clear();
+    hashes_out.clear();
+    if count < 1 || count > 16 { return false; }
+    let alpha = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 32-char unambiguous Crockford-like alphabet
+    for _ in count {
+        var rnd: u8[8] = [0; 8];
+        fill_secure_random(rnd[..]);
+        var code_buf: u8[>..] = [];
+        for j in 8 {
+            if j == 4 { code_buf.push('-'); }
+            code_buf.push(alpha[(rnd[j] & 31) as i64]);
+        }
+        var h_hex: u8[>..] = [];
+        sha256_hex(code_buf[..], h_hex);
+        plain_out.push(kboot_ddd::clip(code_buf[..], 15));
+        hashes_out.push(kboot_ddd::clip(h_hex[..], 64));
+    }
+    return plain_out.len == count && hashes_out.len == count;
+}
+
+// Verify and consume a single-use recovery code in constant time against stored SHA-256 hashes.
+// Marks the matched slot bit in `used_mask` so no code can ever be redeemed twice.
+fn recovery_code_consume(code: const u8[:], hashes: const u8[..64][>..<]&, used_mask: u64&) -> bool {
+    if code.len == 0 || hashes.len == 0 || hashes.len > 64 { return false; }
+    var cand_hex: u8[>..] = [];
+    sha256_hex(code, cand_hex);
+    var matched_idx: i64 = -1;
+    for i in hashes.len {
+        let bit: u64 = (1 as u64) << (i as u64);
+        let unused = (used_mask & bit) == 0;
+        let eq = ct_eq(cand_hex[..], hashes[i][..]);
+        if unused && eq && matched_idx < 0 {
+            matched_idx = i;
+        }
+    }
+    if matched_idx >= 0 {
+        used_mask |= (1 as u64) << (matched_idx as u64);
+        return true;
+    }
+    return false;
 }

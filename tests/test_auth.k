@@ -445,6 +445,54 @@ fn test_es256_jwks_and_project_policy_gate() {
     assert(!kboot_auth::password_verify_auto("wrong", legacy[..]));
     assert(kboot_auth::password_needs_rehash(legacy[..]));
     assert(!kboot_auth::password_verify_auto("x", "$unknown$abc"));
+
+    // RFC 6238 TOTP MFA + Monotonic Step Replay Fencing + Single-Use Recovery Codes
+    // Official RFC 6238 SHA-1 test vector: secret="12345678901234567890", T=59s -> 287082 (6-digit)
+    var rfc_code: u8[>..] = [];
+    assert(kboot_auth::totp_code("12345678901234567890", 59, rfc_code, 6, 30));
+    assert(rfc_code[..] == "287082");
+
+    var raw_sec: u8[>..] = [];
+    var b32_sec: u8[>..] = [];
+    assert(kboot_auth::totp_generate_secret(raw_sec, b32_sec, 20));
+    assert(raw_sec.len == 20 && b32_sec.len == 32);
+
+    var uri: u8[>..] = [];
+    assert(kboot_auth::totp_provisioning_uri("KenseOS", "alice@kense.ai", raw_sec[..], uri));
+    assert(starts_with(uri[..], "otpauth://totp/KenseOS:alice%40kense.ai?secret="));
+
+    var c_t0: u8[>..] = [];
+    var c_t1: u8[>..] = [];
+    assert(kboot_auth::totp_code(raw_sec[..], 1700000010, c_t0)); // step 56666667
+    assert(kboot_auth::totp_code(raw_sec[..], 1700000040, c_t1)); // step 56666668
+    var last_step: i64 = -1;
+    // First verification succeeds and advances last_step
+    assert(kboot_auth::totp_verify_fenced(raw_sec[..], c_t0[..], 1700000010, last_step));
+    assert(last_step == 1700000010 / 30);
+    // Replay of SAME code within same 30s window MUST be rejected!
+    assert(!kboot_auth::totp_verify_fenced(raw_sec[..], c_t0[..], 1700000015, last_step));
+    // Replay of SAME code inside skew window at t1 MUST ALSO be rejected!
+    assert(!kboot_auth::totp_verify_fenced(raw_sec[..], c_t0[..], 1700000040, last_step));
+    // Next step code succeeds and advances last_step monotonically
+    assert(kboot_auth::totp_verify_fenced(raw_sec[..], c_t1[..], 1700000040, last_step));
+    assert(last_step == 1700000040 / 30);
+    // Wrong code rejected without mutating last_step
+    assert(!kboot_auth::totp_verify_fenced(raw_sec[..], "000000", 1700000070, last_step));
+    assert(last_step == 1700000040 / 30);
+
+    // Single-use recovery codes (SHA-256 hashed + bitmask consumed)
+    var plains: u8[..15][>..<] = [];
+    var rhashes: u8[..64][>..<] = [];
+    assert(kboot_auth::recovery_codes_generate(8, plains, rhashes));
+    assert(plains.len == 8 && rhashes.len == 8 && plains[0][..].len == 9 && plains[0][4] == '-');
+    var used_mask: u64 = 0;
+    assert(kboot_auth::recovery_code_consume(plains[3][..], rhashes, used_mask));
+    // Replaying same recovery code MUST fail!
+    assert(!kboot_auth::recovery_code_consume(plains[3][..], rhashes, used_mask));
+    // Another unused code succeeds; bogus code fails
+    assert(kboot_auth::recovery_code_consume(plains[0][..], rhashes, used_mask));
+    assert(!kboot_auth::recovery_code_consume("ZZZZ-ZZZZ", rhashes, used_mask));
+    assert(used_mask == 9);
 }
 
 fn main() {
