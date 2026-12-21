@@ -429,6 +429,22 @@ fn test_es256_jwks_and_project_policy_gate() {
     assert(kboot_auth::cred_ring_verify(cring, "secret-v2-beta", 12000, mkid) && mkid[..] == "k2");
     // Rotating back to historical retired key k1 MUST be rejected!
     assert(kboot_auth::cred_ring_rotate(cring, 2, "k3", "secret-v1-alpha", 10000, 13000) == kboot_auth::CRED_ROT_KEY_REUSED);
+
+    // RFC 9106 Argon2id PHC hashing & zero-downtime PBKDF2 -> Argon2id auto-upgrade verifier
+    var phc: u8[>..] = [];
+    assert(kboot_auth::password_hash_argon2id("correct-horse-battery", phc, 128, 1, 1));
+    assert(starts_with(phc[..], "$argon2id$v=19$m=128,t=1,p=1$"));
+    assert(kboot_auth::password_verify_argon2id("correct-horse-battery", phc[..]));
+    assert(!kboot_auth::password_verify_argon2id("wrong-password", phc[..]));
+    assert(kboot_auth::password_verify_auto("correct-horse-battery", phc[..]));
+    assert(!kboot_auth::password_needs_rehash(phc[..]));
+
+    var legacy: u8[>..] = [];
+    kboot_auth::password_hash("legacy-secret", 200, legacy);
+    assert(kboot_auth::password_verify_auto("legacy-secret", legacy[..]));
+    assert(!kboot_auth::password_verify_auto("wrong", legacy[..]));
+    assert(kboot_auth::password_needs_rehash(legacy[..]));
+    assert(!kboot_auth::password_verify_auto("x", "$unknown$abc"));
 }
 
 fn main() {

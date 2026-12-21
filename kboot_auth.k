@@ -12,7 +12,7 @@ import json;
 import crypto;
 import crypto.ed25519;
 import kboot_ddd;
-
+import crypto.argon2;
 // ---------------------------------------------------------------------------
 // Constant-Time Comparison & Hex Helpers
 // ---------------------------------------------------------------------------
@@ -1963,4 +1963,50 @@ fn cred_ring_verify(ring: const ServiceCredentialRing&, presented_secret: const 
         return true;
     }
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// RFC 9106 Argon2id PHC Password Hashing & Zero-Downtime Auto-Upgrade Verifier
+// ---------------------------------------------------------------------------
+
+// Hash a password using Pure-K RFC 9106 Argon2id PHC format (`$argon2id$v=19$m=...,t=...,p=...$<salt>$<hash>`).
+// OWASP default: 19 MiB (`mem_kib = 19456`), `iterations = 2`, `parallelism = 1`.
+fn password_hash_argon2id(password: const u8[:], out: u8[>..]&, mem_kib: u32 = 19456,
+                          iterations: u32 = 2, parallelism: u32 = 1) -> bool {
+    out.clear();
+    if password.len == 0 || mem_kib < 64 || iterations < 1 || parallelism < 1 { return false; }
+    var salt: u8[16] = [0; 16];
+    fill_secure_random(salt[..]);
+    let params = argon2::Params {
+        variant: argon2::TYPE_ID,
+        mem_kib: mem_kib,
+        iterations: iterations,
+        parallelism: parallelism,
+        tag_len: 32,
+    };
+    return argon2::encode_phc(password, salt[..], params, out);
+}
+
+// Verify a password against an RFC 9106 Argon2 PHC string in constant time.
+fn password_verify_argon2id(password: const u8[:], phc: const u8[:]) -> bool {
+    if password.len == 0 || phc.len < 20 { return false; }
+    return argon2::verify_phc(password, phc);
+}
+
+// Unified delegating password verifier: supports both Argon2id PHC (`$argon2id$...`) and legacy
+// PBKDF2-SHA256 (`pbkdf2_sha256$...`), failing closed on any unknown hash format.
+fn password_verify_auto(password: const u8[:], stored: const u8[:]) -> bool {
+    if starts_with(stored, "$argon2") {
+        return password_verify_argon2id(password, stored);
+    }
+    if starts_with(stored, "pbkdf2_sha256$") {
+        return password_verify(password, stored);
+    }
+    return false;
+}
+
+// Returns true when `stored` uses a legacy scheme (e.g. PBKDF2) and should be transparently
+// upgraded to Argon2id on successful login.
+fn password_needs_rehash(stored: const u8[:]) -> bool {
+    return !starts_with(stored, "$argon2id$v=19$");
 }
