@@ -352,6 +352,47 @@ fn test_es256_jwks_and_project_policy_gate() {
     assert(kboot_auth::jwks_revoke(loaded_ring, "ec-k1"));
     assert(!kboot_auth::jwt_verify_es256_jwks(tok[..], loaded_ring, 500, "https://auth.kense.local", "kense-api", 0, out_pay));
 
+    // Ed25519 (EdDSA / RFC 8037) + multi-alg JWKS + sticky revocation + TTL freshness!
+    var ed_seed1: u8[32] = [0; 32];
+    var ed_pub1: u8[32] = [0; 32];
+    assert(kboot_auth::ed25519_keygen(ed_seed1[..], ed_pub1[..]));
+    var ed_seed2: u8[32] = [0; 32];
+    var ed_pub2: u8[32] = [0; 32];
+    assert(kboot_auth::ed25519_keygen(ed_seed2[..], ed_pub2[..]));
+
+    var ed_tok: u8[>..] = [];
+    assert(kboot_auth::jwt_sign_eddsa("ed-k1", claims, ed_seed1[..], ed_tok));
+    out_pay.clear();
+    assert(kboot_auth::jwt_verify_eddsa(ed_tok[..], ed_pub1[..], 500, "https://auth.kense.local", "kense-api", 0, out_pay));
+    assert(find(out_pay, "\"sub\":\"usr_1\"") >= 0);
+    // Reject wrong key, alg confusion (ES256 token vs EdDSA), expired
+    assert(!kboot_auth::jwt_verify_eddsa(ed_tok[..], ed_pub2[..], 500, "https://auth.kense.local", "kense-api", 0, out_pay));
+    assert(!kboot_auth::jwt_verify_eddsa(tok[..], ed_pub1[..], 500, "https://auth.kense.local", "kense-api", 0, out_pay));
+    assert(!kboot_auth::jwt_verify_eddsa(ed_tok[..], ed_pub1[..], 2500, "https://auth.kense.local", "kense-api", 0, out_pay));
+
+    var multi_ring = kboot_auth::JwksKeyRing { .. };
+    assert(kboot_auth::jwks_add_es256(multi_ring, "ec-k1", pub1[..]));
+    assert(kboot_auth::jwks_add_ed25519(multi_ring, "ed-k1", ed_pub1[..]));
+    var multi_json: u8[>..] = [];
+    kboot_auth::jwks_export_json(multi_ring, multi_json);
+    assert(find(multi_json, "\"kty\":\"OKP\",\"crv\":\"Ed25519\"") >= 0 && find(multi_json, "\"kty\":\"EC\",\"crv\":\"P-256\"") >= 0);
+
+    var synced_ring = kboot_auth::JwksKeyRing { .. };
+    assert(kboot_auth::jwks_refresh_json(synced_ring, multi_json[..], 400000, 300000) == 2);
+    assert(kboot_auth::jwks_is_fresh(synced_ring, 500000));
+    assert(!kboot_auth::jwks_is_fresh(synced_ring, 800000));
+    out_pay.clear();
+    assert(kboot_auth::jwt_verify_jwks(ed_tok[..], synced_ring, 500, "https://auth.kense.local", "kense-api", 0, out_pay));
+    out_pay.clear();
+    assert(kboot_auth::jwt_verify_jwks(tok[..], synced_ring, 500, "https://auth.kense.local", "kense-api", 0, out_pay));
+    // Stale TTL rejects verification until refreshed
+    assert(!kboot_auth::jwt_verify_jwks(ed_tok[..], synced_ring, 900, "https://auth.kense.local", "kense-api", 0, out_pay));
+    // Sticky revocation: replaying stale snapshot MUST NOT resurrect revoked key!
+    assert(kboot_auth::jwks_revoke(synced_ring, "ed-k1"));
+    assert(kboot_auth::jwks_refresh_json(synced_ring, multi_json[..], 900000, 300000) == 1);
+    assert(!kboot_auth::jwt_verify_jwks(ed_tok[..], synced_ring, 950, "https://auth.kense.local", "kense-api", 0, out_pay));
+    assert(kboot_auth::jwt_verify_jwks(tok[..], synced_ring, 950, "https://auth.kense.local", "kense-api", 0, out_pay));
+
     // Epoch-fenced Kense OS ProjectPolicyGate (orgA/app vs orgB/app isolation + revocation)
     var gate = kboot_auth::ProjectPolicyGate { .. };
     assert(kboot_auth::policy_gate_grant(gate, "orgA", "app", "alice", kboot_auth::Right.Act));

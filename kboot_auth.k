@@ -10,6 +10,7 @@ import ffi;
 import base64;
 import json;
 import crypto;
+import crypto.ed25519;
 import kboot_ddd;
 
 // ---------------------------------------------------------------------------
@@ -1399,9 +1400,168 @@ fn jwt_verify_es256(token: const u8[:], pub65: const u8[:], now_sec: i64,
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// RFC 8032 Ed25519 (`EdDSA`) & Multi-Algorithm OIDC JWKS Ring (RFC 7517 / 8037)
+// (Formally verified by specs/tla/JwksKeyRotation.tla)
+// ---------------------------------------------------------------------------
+
+const JWKS_ALG_ES256: i32 = 1;
+const JWKS_ALG_EDDSA: i32 = 2;
+
+// Generate a random 32-byte Ed25519 seed and derive its 32-byte public key.
+fn ed25519_keygen(seed32_out: u8[:], pub32_out: u8[:]) -> bool {
+    if seed32_out.len != 32 || pub32_out.len != 32 { return false; }
+    if !random_bytes(seed32_out) { return false; }
+    return ed25519::public_key(seed32_out, pub32_out);
+}
+
+// Sign a JWT using Ed25519 (`alg: "EdDSA"`, RFC 8037) with optional `kid` header.
+fn jwt_sign_eddsa(kid: const u8[:], payload_json: const u8[:], seed32: const u8[:],
+                  token_out: u8[>..]&) -> bool {
+    if seed32.len != 32 || payload_json.len == 0 { return false; }
+    var hdr: u8[>..] = [];
+    hdr.append("{\"alg\":\"EdDSA\",\"typ\":\"JWT\"");
+    if kid.len > 0 {
+        hdr.append(",\"kid\":");
+        json::format_string(hdr, kid);
+    }
+    hdr.push('}');
+
+    let start = token_out.len;
+    base64url_encode(hdr[..], token_out);
+    token_out.push('.');
+    base64url_encode(payload_json, token_out);
+    let signing_end = token_out.len;
+
+    var sig64: u8[64] = [0; 64];
+    if !ed25519::sign(seed32, token_out[start..signing_end], sig64[..]) {
+        token_out.resize(start);
+        return false;
+    }
+    token_out.push('.');
+    base64url_encode(sig64[..], token_out);
+    return true;
+}
+
+// Shared strict claim validator for asymmetric JWTs (`exp`, `nbf`, `iss`, `aud`, overflow-safe leeway).
+fn jwt_verify_asym_claims(pay_slice: const u8[:], now_sec: i64,
+                          expected_iss: const u8[:], expected_aud: const u8[:],
+                          leeway_sec: i64) -> bool {
+    var pr = json::reader(pay_slice);
+    var pscratch: u8[>..] = [];
+    var exp_val: i64 = 0; var has_exp = false;
+    var nbf_val: i64 = 0; var has_nbf = false;
+    var iss_seen = false; var aud_seen = false;
+    var iss_ok = expected_iss.len == 0;
+    var aud_ok = expected_aud.len == 0;
+    var claim_bad = false;
+    json::each_member(pr) { key =>
+        if find(key, "\\") >= 0 {
+            claim_bad = true;
+            json::skip(pr);
+        } else if key == "exp" {
+            if has_exp { claim_bad = true; }
+            exp_val = json::read_int(pr);
+            has_exp = true;
+        } else if key == "nbf" {
+            if has_nbf { claim_bad = true; }
+            nbf_val = json::read_int(pr);
+            has_nbf = true;
+        } else if key == "iss" {
+            if iss_seen { claim_bad = true; }
+            iss_seen = true;
+            if expected_iss.len > 0 {
+                let v = json::read_string(pr, pscratch);
+                iss_ok = (v == expected_iss);
+            } else { json::skip(pr); }
+        } else if key == "aud" {
+            if aud_seen { claim_bad = true; }
+            aud_seen = true;
+            if expected_aud.len > 0 {
+                if json::peek(pr) == '[' {
+                    json::each_element(pr) {
+                        let av = json::read_string(pr, pscratch);
+                        if av == expected_aud { aud_ok = true; }
+                    }
+                } else {
+                    let av = json::read_string(pr, pscratch);
+                    aud_ok = (av == expected_aud);
+                }
+            } else { json::skip(pr); }
+        } else {
+            json::skip(pr);
+        }
+    }
+    let eff_leeway = if leeway_sec < 0 { 0 } else if leeway_sec > 3600 { 3600 } else { leeway_sec };
+    if !json::finish(pr) || claim_bad || !has_exp || !iss_ok || !aud_ok ||
+       now_sec >= exp_val + eff_leeway || (has_nbf && now_sec + eff_leeway < nbf_val) {
+        return false;
+    }
+    return true;
+}
+
+// Verify an Ed25519 (`EdDSA`) JWT strictly (alg pinned to EdDSA, crit rejected, exp/nbf/iss/aud enforced).
+fn jwt_verify_eddsa(token: const u8[:], pub32: const u8[:], now_sec: i64,
+                    expected_iss: const u8[:], expected_aud: const u8[:],
+                    leeway_sec: i64, payload_out: u8[>..]&) -> bool {
+    if pub32.len != 32 || now_sec <= 0 { return false; }
+    let d1 = find(token, ".");
+    if d1 <= 0 { return false; }
+    let rest = token[d1 + 1..];
+    let d2 = find(rest, ".");
+    if d2 <= 0 { return false; }
+    let sig_start = d1 + 1 + d2 + 1;
+    if sig_start >= token.len { return false; }
+    let hdr_b64 = token[..d1];
+    let pay_b64 = rest[..d2];
+    let sig_b64 = token[sig_start..];
+    if find(sig_b64, ".") >= 0 { return false; }
+    if find(hdr_b64, "=") >= 0 || find(pay_b64, "=") >= 0 || find(sig_b64, "=") >= 0 { return false; }
+
+    var hdr_json: u8[>..] = [];
+    if !base64url_decode(hdr_b64, hdr_json) { return false; }
+    var alg_ok = false;
+    var alg_seen = false;
+    var hdr_bad = false;
+    var hr = json::reader(hdr_json[..]);
+    var scratch: u8[>..] = [];
+    json::each_member(hr) { key =>
+        if find(key, "\\") >= 0 || key == "crit" {
+            hdr_bad = true;
+            json::skip(hr);
+        } else if key == "alg" {
+            if alg_seen { hdr_bad = true; }
+            alg_seen = true;
+            let v = json::read_string(hr, scratch);
+            alg_ok = (v == "EdDSA");
+        } else {
+            json::skip(hr);
+        }
+    }
+    if !json::finish(hr) || hdr_bad || !alg_ok { return false; }
+
+    var sig_raw: u8[>..] = [];
+    if !base64url_decode(sig_b64, sig_raw) || sig_raw.len != 64 { return false; }
+    let signing_input = token[..d1 + 1 + d2];
+    if !ed25519::verify(pub32, signing_input, sig_raw[..]) { return false; }
+
+    let pay_start = payload_out.len;
+    if !base64url_decode(pay_b64, payload_out) {
+        payload_out.resize(pay_start);
+        return false;
+    }
+    if !jwt_verify_asym_claims(payload_out[pay_start..], now_sec, expected_iss, expected_aud, leeway_sec) {
+        payload_out.resize(pay_start);
+        return false;
+    }
+    return true;
+}
+
 struct JwksKeyEntry {
     kid: u8[..63] = "",
+    alg: i32 = 1,
     pub65: u8[65] = [0; 65],
+    pub32: u8[32] = [0; 32],
     revoked: bool = false,
     active: bool = false,
 }
@@ -1409,14 +1569,25 @@ struct JwksKeyEntry {
 struct JwksKeyRing {
     keys: JwksKeyEntry[16] = [JwksKeyEntry { .. }; 16],
     count: i64 = 0,
+    version: i64 = 0,
+    fetched_at_ms: i64 = 0,
+    ttl_ms: i64 = 0,
+}
+
+checkfree fn jwks_is_fresh(ring: const JwksKeyRing&, now_ms: i64) -> bool {
+    if ring.ttl_ms <= 0 { return true; }
+    if ring.version <= 0 || now_ms < ring.fetched_at_ms { return false; }
+    return (now_ms - ring.fetched_at_ms) < ring.ttl_ms;
 }
 
 fn jwks_add_es256(ring: JwksKeyRing&, kid: const u8[:], pub65: const u8[:]) -> bool {
     if kid.len == 0 || kid.len > 63 || pub65.len != 65 || pub65[0] != 0x04 { return false; }
     for i in ring.count {
         if ring.keys[i].kid[..] == kid {
+            // Sticky revocation tombstone: never resurrect a revoked kid!
+            if ring.keys[i].revoked { return false; }
+            ring.keys[i].alg = JWKS_ALG_ES256;
             for j in 65 { ring.keys[i].pub65[j] = pub65[j]; }
-            ring.keys[i].revoked = false;
             ring.keys[i].active = true;
             return true;
         }
@@ -1424,7 +1595,31 @@ fn jwks_add_es256(ring: JwksKeyRing&, kid: const u8[:], pub65: const u8[:]) -> b
     if ring.count >= 16 { return false; }
     let idx = ring.count;
     ring.keys[idx].kid = kboot_ddd::clip(kid, 63);
+    ring.keys[idx].alg = JWKS_ALG_ES256;
     for j in 65 { ring.keys[idx].pub65[j] = pub65[j]; }
+    ring.keys[idx].revoked = false;
+    ring.keys[idx].active = true;
+    ring.count += 1;
+    return true;
+}
+
+fn jwks_add_ed25519(ring: JwksKeyRing&, kid: const u8[:], pub32: const u8[:]) -> bool {
+    if kid.len == 0 || kid.len > 63 || pub32.len != 32 { return false; }
+    for i in ring.count {
+        if ring.keys[i].kid[..] == kid {
+            // Sticky revocation tombstone: never resurrect a revoked kid!
+            if ring.keys[i].revoked { return false; }
+            ring.keys[i].alg = JWKS_ALG_EDDSA;
+            for j in 32 { ring.keys[i].pub32[j] = pub32[j]; }
+            ring.keys[i].active = true;
+            return true;
+        }
+    }
+    if ring.count >= 16 { return false; }
+    let idx = ring.count;
+    ring.keys[idx].kid = kboot_ddd::clip(kid, 63);
+    ring.keys[idx].alg = JWKS_ALG_EDDSA;
+    for j in 32 { ring.keys[idx].pub32[j] = pub32[j]; }
     ring.keys[idx].revoked = false;
     ring.keys[idx].active = true;
     ring.count += 1;
@@ -1435,34 +1630,45 @@ fn jwks_revoke(ring: JwksKeyRing&, kid: const u8[:]) -> bool {
     for i in ring.count {
         if ring.keys[i].kid[..] == kid {
             ring.keys[i].revoked = true;
+            ring.keys[i].active = false;
             return true;
         }
     }
     return false;
 }
 
-// Export active non-revoked ES256 keys as RFC 7517 `/.well-known/jwks.json`.
+// Export active non-revoked ES256 & Ed25519 keys as RFC 7517 / RFC 8037 `/.well-known/jwks.json`.
 fn jwks_export_json(ring: const JwksKeyRing&, out: u8[>..]&) {
     out.append("{\"keys\":[");
     var emitted: i64 = 0;
     for i in ring.count {
         if !ring.keys[i].active || ring.keys[i].revoked { continue; }
         if emitted > 0 { out.push(','); }
-        var xb64: u8[>..] = [];
-        var yb64: u8[>..] = [];
-        base64url_encode(ring.keys[i].pub65[1..33], xb64);
-        base64url_encode(ring.keys[i].pub65[33..65], yb64);
-        out.append("{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES256\",\"use\":\"sig\",\"kid\":");
-        json::format_string(out, ring.keys[i].kid[..]);
-        out.append(",\"x\":"); json::format_string(out, xb64[..]);
-        out.append(",\"y\":"); json::format_string(out, yb64[..]);
-        out.push('}');
+        if ring.keys[i].alg == JWKS_ALG_EDDSA {
+            var xb64: u8[>..] = [];
+            base64url_encode(ring.keys[i].pub32[..], xb64);
+            out.append("{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"use\":\"sig\",\"kid\":");
+            json::format_string(out, ring.keys[i].kid[..]);
+            out.append(",\"x\":"); json::format_string(out, xb64[..]);
+            out.push('}');
+        } else {
+            var xb64: u8[>..] = [];
+            var yb64: u8[>..] = [];
+            base64url_encode(ring.keys[i].pub65[1..33], xb64);
+            base64url_encode(ring.keys[i].pub65[33..65], yb64);
+            out.append("{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES256\",\"use\":\"sig\",\"kid\":");
+            json::format_string(out, ring.keys[i].kid[..]);
+            out.append(",\"x\":"); json::format_string(out, xb64[..]);
+            out.append(",\"y\":"); json::format_string(out, yb64[..]);
+            out.push('}');
+        }
         emitted += 1;
     }
     out.append("]}");
 }
 
-// Parse RFC 7517 JWKS JSON and load valid EC P-256 public keys into `ring`.
+// Parse RFC 7517 / RFC 8037 JWKS JSON and load valid EC P-256 & OKP Ed25519 public keys into `ring`.
+// Sticky-revoked keys are strictly ignored so stale snapshots can never resurrect revoked credentials.
 fn jwks_load_json(ring: JwksKeyRing&, jwks_json: const u8[:]) -> i64 {
     var r = json::reader(jwks_json);
     var loaded: i64 = 0;
@@ -1483,7 +1689,14 @@ fn jwks_load_json(ring: JwksKeyRing&, jwks_json: const u8[:]) -> i64 {
                     else if mk == "y" { yb64 = kboot_ddd::clip(json::read_string(r, sbuf), 95); }
                     else { json::skip(r); }
                 }
-                if kty[..] == "EC" && crv[..] == "P-256" && kid.len > 0 && xb64.len > 0 && yb64.len > 0 {
+                if kty[..] == "OKP" && crv[..] == "Ed25519" && kid.len > 0 && xb64.len > 0 {
+                    var xraw: u8[>..] = [];
+                    if base64url_decode(xb64[..], xraw) && xraw.len == 32 {
+                        if jwks_add_ed25519(ring, kid[..], xraw[..]) {
+                            loaded += 1;
+                        }
+                    }
+                } else if kty[..] == "EC" && crv[..] == "P-256" && kid.len > 0 && xb64.len > 0 && yb64.len > 0 {
                     var xraw: u8[>..] = [];
                     var yraw: u8[>..] = [];
                     if base64url_decode(xb64[..], xraw) && base64url_decode(yb64[..], yraw) &&
@@ -1505,12 +1718,28 @@ fn jwks_load_json(ring: JwksKeyRing&, jwks_json: const u8[:]) -> i64 {
         }
     }
     if !json::finish(r) { return 0; }
+    if loaded > 0 { ring.version += 1; }
     return loaded;
 }
 
-fn jwt_verify_es256_jwks(token: const u8[:], ring: const JwksKeyRing&, now_sec: i64,
-                         expected_iss: const u8[:], expected_aud: const u8[:],
-                         leeway_sec: i64, payload_out: u8[>..]&) -> bool {
+// Refresh `ring` from a JWKS snapshot with monotonic timestamp & TTL freshness tracking.
+fn jwks_refresh_json(ring: JwksKeyRing&, jwks_json: const u8[:], now_ms: i64, ttl_ms: i64) -> i64 {
+    if now_ms < ring.fetched_at_ms || ttl_ms <= 0 { return 0; }
+    let n = jwks_load_json(ring, jwks_json);
+    if n > 0 {
+        ring.fetched_at_ms = now_ms;
+        ring.ttl_ms = ttl_ms;
+    }
+    return n;
+}
+
+// Unified multi-algorithm OIDC JWKS verifier (`ES256` + `EdDSA`) with TTL freshness,
+// sticky revocation enforcement, and strict per-key `alg` pinning (prevents alg confusion).
+fn jwt_verify_jwks(token: const u8[:], ring: const JwksKeyRing&, now_sec: i64,
+                   expected_iss: const u8[:], expected_aud: const u8[:],
+                   leeway_sec: i64, payload_out: u8[>..]&) -> bool {
+    if now_sec <= 0 { return false; }
+    if ring.ttl_ms > 0 && !jwks_is_fresh(ring, now_sec * 1000) { return false; }
     let d1 = find(token, ".");
     if d1 <= 0 { return false; }
     var hdr_json: u8[>..] = [];
@@ -1525,11 +1754,21 @@ fn jwt_verify_es256_jwks(token: const u8[:], ring: const JwksKeyRing&, now_sec: 
     if !json::finish(hr) || kid.len == 0 { return false; }
     for i in ring.count {
         if ring.keys[i].active && !ring.keys[i].revoked && ring.keys[i].kid[..] == kid[..] {
+            if ring.keys[i].alg == JWKS_ALG_EDDSA {
+                return jwt_verify_eddsa(token, ring.keys[i].pub32[..], now_sec,
+                    expected_iss, expected_aud, leeway_sec, payload_out);
+            }
             return jwt_verify_es256(token, ring.keys[i].pub65[..], now_sec,
                 expected_iss, expected_aud, leeway_sec, payload_out);
         }
     }
     return false;
+}
+
+fn jwt_verify_es256_jwks(token: const u8[:], ring: const JwksKeyRing&, now_sec: i64,
+                         expected_iss: const u8[:], expected_aud: const u8[:],
+                         leeway_sec: i64, payload_out: u8[>..]&) -> bool {
+    return jwt_verify_jwks(token, ring, now_sec, expected_iss, expected_aud, leeway_sec, payload_out);
 }
 
 // Epoch-Fenced Kense OS Project Policy Gate (`KPolicy` compatible)
